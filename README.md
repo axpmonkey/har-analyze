@@ -159,6 +159,8 @@ or dark appearance.
   800 ms and at least four times the capture's typical wait is Medium.
 - **Retries are joined up.** When a request failed and was sent again until it worked, or kept
   stopping at the same length, one finding says how often and whether it points to a timeout.
+- **A long wait for one endpoint counts.** When one endpoint was the only thing in progress for at
+  least 1 s, and for a fifth of the time that requests were in progress, it is a Medium finding.
 - **An error run needs a shared cause.** Only network errors and 5xx responses count; a missing
   image does not.
 
@@ -258,8 +260,9 @@ The beginning of `--brief` for a sample capture (shortened):
 | GET localhost:18080/api/delay | 11 | 1,509 (max) | 7 | 2,010 |
 ```
 
-Start with **Key Findings**, **Incidents** and **Where the Elapsed Time Went**. Every failed request is in exactly one incident, with
-the time window to search in server logs and which logs to open.
+In any report, start with the findings and the incidents. Every failed request is in exactly one
+incident, with the time window to search in server logs and which logs to open. The full report
+also has **Where the Elapsed Time Went**; the brief leaves it out.
 
 ### Options of `analyze`
 

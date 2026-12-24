@@ -8,8 +8,10 @@ from PySide6.QtCore import QModelIndex, Qt, Signal, Slot
 from PySide6.QtWidgets import QHBoxLayout, QSplitter, QTableView, QVBoxLayout, QWidget
 
 from ..cli import (
+    ELAPSED_TABLE_MAX_ROWS,
     DomainAnalysis,
     DomainHealth,
+    ElapsedBreakdown,
     HarAnalysisReport,
     Incident,
     IssueSeverity,
@@ -83,11 +85,39 @@ def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
     backend = [finding(item) for item in report.key_findings if not item.frontend]
     advice = [finding(item) for item in report.key_findings if item.frontend]
     parts = ["<h3>Findings</h3>", *(backend or ["<p>Nothing stands out in this capture.</p>"])]
+    if report.elapsed:
+        parts += _elapsed_html(report.elapsed, theme)
     if report.pages:
         parts += ["<h3>Page loads</h3>", _pages_html(report.pages, theme)]
     if advice:
         parts += ["<h3>Front-end advice</h3>", *advice]
     return "".join(parts)
+
+
+def _elapsed_html(elapsed: ElapsedBreakdown, theme: Theme) -> list[str]:
+    shown = [item for item in elapsed.endpoints if item.alone_ms > 0][:ELAPSED_TABLE_MAX_ROWS]
+    if not shown:
+        return []
+    rows = "".join(
+        f'<tr><td align="right" style="padding-right:12px">'
+        f"{escape(format_duration_ms(item.alone_ms))}</td>"
+        f"<td>{escape(f'{item.method} {item.domain}{item.endpoint}')}"
+        + (
+            f' <span style="color:{theme.critical}">{item.failure_count:,} failed</span>'
+            if item.failure_count
+            else ""
+        )
+        + "</td></tr>"
+        for item in shown
+    )
+    return [
+        "<h3>Where the time went</h3>",
+        f'<p style="color:{theme.muted_text}">Requests were in progress for '
+        f"{escape(format_duration_ms(elapsed.in_flight_ms))} of "
+        f"{escape(format_duration_ms(elapsed.capture_ms))}. "
+        "Time when only this endpoint was in progress:</p>",
+        f'<table cellspacing="0" cellpadding="2">{rows}</table>',
+    ]
 
 
 def _pages_html(pages: list[PageSummary], theme: Theme) -> str:

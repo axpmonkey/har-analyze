@@ -10,7 +10,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
@@ -26,6 +26,7 @@ from ..cli import (
     correlation_headers,
     decoded_body_bytes,
     long_lived_kind,
+    parse_server_timings,
     redact_url,
     response_content_type,
 )
@@ -73,6 +74,7 @@ class RequestRow:
     is_latency_sample: bool
     warnings: tuple[str, ...]
     correlation: dict[str, str]
+    server_timings: dict[str, float]  # as the server reported them, in ms
 
     @property
     def is_problem(self) -> bool:
@@ -184,9 +186,30 @@ def build_rows(har: Har, analyzer: HarAnalyzer) -> list[RequestRow]:
             is_latency_sample=long_lived_kind(entry) is None and analyzer.is_latency_sample(entry),
             warnings=tuple(entry.timing_warnings),
             correlation=correlation_headers(entry),
+            server_timings=parse_server_timings(entry.response.headers),
         )
         for entry in entries
     ]
+
+
+def log_search_text(row: RequestRow, *, show_query: bool) -> str:
+    """What to look for in server logs, as plain text; times are in UTC, as most logs use."""
+
+    def utc(moment: datetime) -> str:
+        return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    lines = [
+        f"{row.method} {row.host}{row.path_with_query if show_query else row.path}",
+        f"Result: {row.status or ''} {row.error_text or row.error_category or ''}".rstrip(),
+        f"Sent: {utc(row.started)} (UTC, browser clock)",
+    ]
+    if row.total_ms >= 0:
+        lines.append(f"Finished: {utc(row.started + timedelta(milliseconds=row.total_ms))}")
+    lines.extend(f"{name}: {value}" for name, value in row.correlation.items())
+    if row.server_ip:
+        lines.append(f"Server IP seen by the browser: {row.server_ip}")
+    lines.append(f"HAR entry: {row.entry_index}")
+    return "\n".join(lines)
 
 
 def display_name(row: RequestRow, *, show_query: bool) -> str:

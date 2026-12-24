@@ -1,0 +1,321 @@
+"""What changed between two captures of the same thing, endpoint by endpoint."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from enum import StrEnum
+from http import HTTPStatus
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field
+
+from .cli import (
+    EndpointStats,
+    HarAnalysisReport,
+    OutputFormatter,
+    ReportSection,
+    __version__,
+    format_bytes,
+    format_duration_ms,
+    known_ms,
+    tail_value,
+)
+
+__all__ = [
+    "CaptureComparison",
+    "ChangeKind",
+    "EndpointChange",
+    "FigureChange",
+    "compare_reports",
+    "comparison_json",
+    "comparison_markdown",
+    "comparison_sections",
+]
+
+# A difference must be both noticeable and large for the endpoint to count as a change.
+MIN_CHANGE_MS = 100.0
+MIN_CHANGE_RATIO = 0.25
+FEW_SAMPLES = 5
+SHOWN_ENDPOINTS = 40
+
+
+class ChangeKind(StrEnum):
+    """What happened to an endpoint: failures and changes first, then what stayed as it was."""
+
+    NEWLY_FAILING = "newly failing"
+    SLOWER = "slower"
+    FIXED = "fixed"
+    FASTER = "faster"
+    STILL_FAILING = "still failing"
+    ONLY_AFTER = "only after"
+    ONLY_BEFORE = "only before"
+    UNCHANGED = "no clear change"
+
+
+class FigureChange(BaseModel):
+    """One headline figure in both captures; None when it was not measured."""
+
+    name: str
+    unit: str  # "count", "ms" or "bytes"
+    before: float | None
+    after: float | None
+
+    @property
+    def difference(self) -> float | None:
+        """After minus before."""
+        if self.before is None or self.after is None:
+            return None
+        return self.after - self.before
+
+
+class EndpointChange(BaseModel):
+    """One endpoint in both captures. Waits are medians of the responses that were not 5xx."""
+
+    kind: ChangeKind
+    method: str
+    url_pattern: str
+    before_count: int
+    after_count: int
+    before_failures: int
+    after_failures: int
+    before_wait_ms: float | None
+    after_wait_ms: float | None
+    is_few_samples: bool  # a change seen in so few requests can be chance
+
+    @property
+    def request(self) -> str:
+        """Method, host and path template."""
+        parts = urlsplit(self.url_pattern)
+        return f"{self.method} {parts.netloc}{parts.path}"
+
+    @property
+    def wait_difference_ms(self) -> float | None:
+        """After minus before."""
+        if self.before_wait_ms is None or self.after_wait_ms is None:
+            return None
+        return self.after_wait_ms - self.before_wait_ms
+
+
+class CaptureComparison(BaseModel):
+    """Two captures side by side."""
+
+    before_name: str
+    after_name: str
+    figures: list[FigureChange]
+    endpoints: list[EndpointChange]
+    notes: list[str] = Field(default_factory=list)
+
+    @property
+    def title(self) -> str:
+        """Which captures are compared."""
+        return f"HAR comparison: {self.before_name} → {self.after_name}"
+
+    @property
+    def headline(self) -> str:
+        """The outcome in one line."""
+        return f"Endpoints: {self.summary or 'none'}"
+
+    @property
+    def summary(self) -> str:
+        """How many endpoints changed in which way."""
+        counts = Counter(change.kind for change in self.endpoints)
+        return ", ".join(f"{counts[kind]} {kind}" for kind in ChangeKind if counts[kind])
+
+
+def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[FigureChange]:
+    def failed(report: HarAnalysisReport) -> float:
+        return float(sum(incident.failure_count for incident in report.incidents))
+
+    def tail(report: HarAnalysisReport) -> float | None:
+        return tail_value(report.overall_timings) if report.overall_timings.count else None
+
+    def in_flight(report: HarAnalysisReport) -> float | None:
+        # Not the capture's length, which depends on when the recording was stopped
+        return report.elapsed.in_flight_ms if report.elapsed else None
+
+    def change(name: str, unit: str, first: float | None, second: float | None) -> FigureChange:
+        return FigureChange(name=name, unit=unit, before=first, after=second)
+
+    return [
+        change("Requests", "count", before.total_requests, after.total_requests),
+        change("Failed", "count", failed(before), failed(after)),
+        change("Typical response", "ms", before.overall_timings.p50, after.overall_timings.p50),
+        change("Slow responses", "ms", tail(before), tail(after)),
+        change(
+            "Transferred", "bytes", before.total_bytes_transferred, after.total_bytes_transferred
+        ),
+        change("Requests in progress", "ms", in_flight(before), in_flight(after)),
+    ]
+
+
+def _was_answered(endpoint: EndpointStats) -> bool:
+    return any(HTTPStatus.OK <= status < HTTPStatus.BAD_REQUEST for status in endpoint.status_codes)
+
+
+def _kind(
+    before: EndpointStats | None, after: EndpointStats | None, difference_ms: float | None
+) -> ChangeKind:
+    if after is None:
+        return ChangeKind.ONLY_BEFORE
+    if after.failure_count:
+        failed_before = before is not None and before.failure_count
+        return ChangeKind.STILL_FAILING if failed_before else ChangeKind.NEWLY_FAILING
+    if before is None:
+        return ChangeKind.ONLY_AFTER
+    if before.failure_count and _was_answered(after):
+        return ChangeKind.FIXED
+    base = known_ms(before.served_wait_timings.p50)
+    if difference_ms is None or abs(difference_ms) < max(MIN_CHANGE_MS, base * MIN_CHANGE_RATIO):
+        return ChangeKind.UNCHANGED
+    return ChangeKind.SLOWER if difference_ms > 0 else ChangeKind.FASTER
+
+
+def compare_reports(
+    before: HarAnalysisReport, after: HarAnalysisReport, before_name: str, after_name: str
+) -> CaptureComparison:
+    """Compare two reports; both must come from the same path and expected-response rules."""
+    before_endpoints = {(e.method, e.url_pattern): e for e in before.endpoints}
+    after_endpoints = {(e.method, e.url_pattern): e for e in after.endpoints}
+    changes: list[EndpointChange] = []
+    for method, url_pattern in {**before_endpoints, **after_endpoints}:
+        first = before_endpoints.get((method, url_pattern))
+        second = after_endpoints.get((method, url_pattern))
+        waits = (
+            first.served_wait_timings.p50 if first else None,
+            second.served_wait_timings.p50 if second else None,
+        )
+        difference = None if waits[0] is None or waits[1] is None else waits[1] - waits[0]
+        counts = (first.count if first else 0, second.count if second else 0)
+        changes.append(
+            EndpointChange(
+                kind=_kind(first, second, difference),
+                method=method,
+                url_pattern=url_pattern,
+                before_count=counts[0],
+                after_count=counts[1],
+                before_failures=first.failure_count if first else 0,
+                after_failures=second.failure_count if second else 0,
+                before_wait_ms=waits[0],
+                after_wait_ms=waits[1],
+                is_few_samples=min(counts) < FEW_SAMPLES,
+            )
+        )
+    order = {kind: rank for rank, kind in enumerate(ChangeKind)}
+    changes.sort(
+        key=lambda c: (
+            order[c.kind],
+            -(c.after_failures or c.before_failures),
+            -abs(c.wait_difference_ms or 0.0),
+            c.request,
+        )
+    )
+    notes = [
+        "Two captures differ by chance too. Trust a change more when it has several samples or "
+        "comes back in another pair of captures."
+    ]
+    hosts = [{urlsplit(e.url_pattern).netloc for e in r.endpoints} for r in (before, after)]
+    if hosts[0] and hosts[1] and not hosts[0] & hosts[1]:
+        notes.insert(
+            0, "The captures have no host in common, so no endpoint could be compared with itself."
+        )
+    return CaptureComparison(
+        before_name=before_name,
+        after_name=after_name,
+        figures=_figures(before, after),
+        endpoints=changes,
+        notes=notes,
+    )
+
+
+def format_figure(value: float | None, unit: str) -> str:
+    """A figure in the report's own style."""
+    if value is None:
+        return "-"
+    if unit == "ms":
+        return format_duration_ms(value)
+    return format_bytes(int(value)) if unit == "bytes" else f"{value:,.0f}"
+
+
+def format_difference(value: float | None, unit: str) -> str:
+    """A difference with its sign."""
+    if value is None:
+        return "-"
+    if value == 0:
+        return "same"
+    return f"{'+' if value > 0 else '-'}{format_figure(abs(value), unit)}"
+
+
+def format_wait(value: float | None) -> str:
+    """A median wait, or a dash when none was measured."""
+    return format_figure(value, "ms")
+
+
+def comparison_sections(comparison: CaptureComparison) -> list[ReportSection]:
+    """Headline figures and changed endpoints, for the terminal and Markdown."""
+    changed = [c for c in comparison.endpoints if c.kind != ChangeKind.UNCHANGED]
+    footnotes = list(comparison.notes)
+    if len(changed) > SHOWN_ENDPOINTS:
+        footnotes.append(
+            f"{len(changed) - SHOWN_ENDPOINTS} more changed endpoint(s) not shown; --json has all"
+        )
+    sections = [
+        ReportSection(
+            title="Headline figures",
+            note="",
+            headers=("Figure", "Before", "After", "Difference"),
+            rows=[
+                (
+                    figure.name,
+                    format_figure(figure.before, figure.unit),
+                    format_figure(figure.after, figure.unit),
+                    format_difference(figure.difference, figure.unit),
+                )
+                for figure in comparison.figures
+            ],
+        )
+    ]
+    if changed:
+        sections.append(
+            ReportSection(
+                title="Changed endpoints",
+                note=(
+                    "Wait = median time to first byte of responses that were not 5xx. Slower and "
+                    f"faster mean at least {MIN_CHANGE_MS:.0f} ms and {MIN_CHANGE_RATIO:.0%}. "
+                    f"* = fewer than {FEW_SAMPLES} requests on one side."
+                ),
+                headers=("Change", "Request", "Failed", "Wait before", "Wait after", "Difference"),
+                rows=[
+                    (
+                        f"{change.kind}{' *' if change.is_few_samples else ''}",
+                        change.request,
+                        f"{change.before_failures} of {change.before_count} → "
+                        f"{change.after_failures} of {change.after_count}",
+                        format_wait(change.before_wait_ms),
+                        format_wait(change.after_wait_ms),
+                        format_difference(change.wait_difference_ms, "ms"),
+                    )
+                    for change in changed[:SHOWN_ENDPOINTS]
+                ],
+                footnotes=tuple(footnotes),
+            )
+        )
+    return sections
+
+
+def comparison_json(comparison: CaptureComparison) -> str:
+    """The whole comparison as JSON."""
+    payload = {
+        "schema_version": 1,
+        "tool": "har-analyze",
+        "tool_version": __version__,
+        "comparison": comparison.model_dump(mode="json"),
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+
+
+def comparison_markdown(comparison: CaptureComparison) -> str:
+    """The comparison as a Markdown document."""
+    return OutputFormatter().markdown_sections(
+        comparison.title, comparison.headline, comparison_sections(comparison)
+    )

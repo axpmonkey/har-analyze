@@ -6,8 +6,8 @@ gives the exact times and request details you need to find the same requests in 
 
 It comes in two forms that share the same analysis, so their figures always agree:
 
-- **A desktop window**, `har-analyze-gui`, with a summary, a waterfall of every request, graphs
-  and the full report. On Windows it is one `.exe` with nothing to install.
+- **A desktop window**, `har-analyze-gui`, with a summary, a waterfall of every request, graphs,
+  a comparison of two captures and the full report. On Windows it is one `.exe` with nothing to install.
 - **A command**, `har-analyze`, for terminals, scripts and custom thresholds.
 
 Everything runs on your computer. HAR Analyze never uploads a capture and never contacts the
@@ -87,6 +87,9 @@ Start here. The tiles show the headline figures: requests, failures, typical (me
 
 - **Findings**, each with a suggested next step. Page load times and front-end advice follow when
   the capture has them.
+- **Where the time went**, in clock time: the endpoints that were the only thing in progress, and
+  for how long. Overlapping requests count once. If the page needed that endpoint, making it
+  faster shortens the wait directly; background polling can look the same.
 - **Failed requests, grouped by endpoint**, so one broken service is one line and not fifty.
 - **Hosts**, with each one's health, failures, response times and where most of its time goes.
 
@@ -103,7 +106,8 @@ the capture records but does not explain.
 | Find requests | Type part of a URL, status, IP address or correlation ID |
 | Narrow the list | Choose a host or type, or switch on **Failures only** |
 | Sort | Click a column heading |
-| See one request in full | Click it: phase times, status or error, protocol, sizes, server IP, connection and correlation IDs |
+| See one request in full | Click it: phase times, status or error, protocol, sizes, server IP, connection, correlation IDs, and the times the server itself reported (`Server-Timing`, `X-Response-Time`, `X-Runtime`) |
+| Look it up in server logs | Select **Copy for log search** beside the details: its UTC start and end, path, status and request IDs |
 | Zoom in time | Hold **Ctrl** (**⌘** on macOS) and scroll over the bars, or use **-** and **+** |
 | See every listed request again | Select **Fit** |
 
@@ -118,10 +122,24 @@ the capture records but does not explain.
 
 Click a point or bar to see its requests. Scroll to zoom in time and drag to move.
 
+### Compare: what changed
+
+Open the later capture, such as the one after a fix, then select **Compare with…** and choose the
+earlier one. **Swap before and after** turns them round. The table lists every endpoint that is
+newly failing, slower, fixed, faster, still failing, or in one capture only. Double-click a row to
+see its requests in the open capture, and **Export comparison** to save it.
+
+- **Slower** and **faster** mean that the median wait changed by at least 100 ms and 25%.
+- **Fixed** means that the endpoint failed before, and now answered without a failure.
+- **Few** samples means fewer than five requests on one side. Two captures always differ a little,
+  so record another pair before you rely on such a change.
+
+Record both captures the same way: same browser, same steps, same cache setting.
+
 ### Full report and export
 
-**Full report** is the detailed report that the command writes. **Export report** saves it as HTML,
-Markdown or JSON.
+**Full report** starts with the conclusion: the findings, the failures and where the time went. The
+evidence follows as an appendix. **Export report** saves it as HTML, Markdown or JSON.
 
 Query-string values are hidden in the window and in exports because they often hold tokens. **Show
 query strings** reveals them, in exports too. The search box looks in query strings even while
@@ -161,7 +179,7 @@ sees only its own side of the connection.
 | Status 0 with a network error | No usable response reached the browser | The error category; firewalls, certificates, ad blockers |
 | A gap with no requests | The browser was busy, or waiting for the user | JavaScript work, in the browser's own profiler |
 
-To match a request with server logs, use its start time, path and any correlation ID. The times come
+To match a request with server logs, use **Copy for log search** on the Waterfall tab. The times come
 from the browser's clock, so allow for a difference with the server's.
 
 ## Run from a terminal with uv
@@ -211,7 +229,10 @@ har-analyze analyze capture.har -o report.md    # full report as Markdown
 har-analyze analyze capture.har --brief         # short Markdown summary, at most 5 KiB
 har-analyze analyze capture.har --json out.json # also write every figure as JSON
 har-analyze analyze capture.har --slow-ms 2000  # call an endpoint slow above 2 s, not 10 s
+har-analyze compare before.har after.har        # what changed between two captures
 ```
+
+`compare` takes `-o`, `--json`, `--expect` and `--path-rule`, which work as for `analyze`.
 
 The beginning of `--brief` for a sample capture (shortened):
 
@@ -237,10 +258,10 @@ The beginning of `--brief` for a sample capture (shortened):
 | GET localhost:18080/api/delay | 11 | 1,509 (max) | 7 | 2,010 |
 ```
 
-Start with **Key Findings** and **Incidents**. Every failed request is in exactly one incident, with
+Start with **Key Findings**, **Incidents** and **Where the Elapsed Time Went**. Every failed request is in exactly one incident, with
 the time window to search in server logs and which logs to open.
 
-### Options
+### Options of `analyze`
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -292,6 +313,8 @@ Quote rules that contain `*` so the shell does not expand them.
 | Cancelled, blocked or not sent | Requests the browser itself cancelled or never sent (navigation, CSP, an extension). Informational, never failures. |
 | Served locally | Answered by the browser cache or a service worker; excluded from latency figures and transfer totals. |
 | Total duration | Sum of request durations. Concurrent requests overlap, so it can exceed the capture duration. |
+| In progress | Clock time during which at least one request was open. Overlapping requests count once. |
+| Alone | Clock time during which no other endpoint had a request open. |
 
 Durations are shown in one style: `<1 ms`, `250 ms`, `1.51 s`, `1 min 0.4 s`. Sizes use
 1024-based units: `512 B`, `1.5 KiB`, `5.0 MiB`. A `-` means the capture did not record

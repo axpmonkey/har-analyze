@@ -6,7 +6,7 @@ Analyze HAR files with deterministic performance insights.
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 import base64
 import binascii
@@ -17,8 +17,9 @@ import math
 import re
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
@@ -1925,6 +1926,7 @@ class EndpointStats(BaseModel):
     url_pattern: str
     method: str = ""
     count: int
+    failure_count: int = 0  # network errors, and 4xx/5xx that no expected rule matches
     timings: TimingStatistics
     blocked_timings: TimingStatistics
     dns_timings: TimingStatistics
@@ -2066,6 +2068,27 @@ class CacheAnalysis(BaseModel):
     repeated_downloads: list[dict[str, Any]]  # [{url, count, total_bytes}]
     missing_cache_control_count: int
     served_without_download_ratio: float  # (cache hits + 304s) / cacheable GETs
+
+
+class EndpointElapsed(BaseModel):
+    """How much of the clock one endpoint took, with overlapping requests counted once."""
+
+    method: str
+    domain: str
+    endpoint: str
+    request_count: int
+    failure_count: int
+    in_flight_ms: float  # at least one of its requests was open
+    alone_ms: float  # and no other endpoint's was
+
+
+class ElapsedBreakdown(BaseModel):
+    """Clock time of the capture. Unlike summed request times, it never exceeds the capture."""
+
+    capture_ms: float
+    in_flight_ms: float  # at least one request was open
+    idle_ms: float
+    endpoints: list[EndpointElapsed]  # the longest alone first
 
 
 class RetryChain(BaseModel):
@@ -2344,6 +2367,7 @@ class HarAnalysisReport(BaseModel):
     cache_analysis: CacheAnalysis | None = None
     error_bursts: list[ErrorBurst] = Field(default_factory=list)
     retry_chains: list[RetryChain] = Field(default_factory=list)
+    elapsed: ElapsedBreakdown | None = None
     # Hosts outside the page's site that never answered, when several sites did that at once.
     unreached_external_hosts: list[str] = Field(default_factory=list)
     request_rate_stats: RequestRateStats | None = None
@@ -2647,6 +2671,7 @@ class HarAnalyzer:
             cache_analysis=self._analyze_caching(entries),
             error_bursts=self._detect_error_bursts(issues, unreached_hosts),
             retry_chains=self._retry_chains(entries),
+            elapsed=self._elapsed_breakdown(entries),
             unreached_external_hosts=sorted(unreached_hosts),
             request_rate_stats=self._compute_request_rate(entries, capture_start, capture_end),
             settings=self.settings,
@@ -2772,6 +2797,74 @@ class HarAnalyzer:
         if len(set(unreached.values())) < self.UNREACHED_MIN_SITES:
             return frozenset()
         return frozenset(unreached)
+
+    def _elapsed_breakdown(self, entries: list[HarEntry]) -> ElapsedBreakdown | None:
+        """Sweep the clock once, noting which endpoints had a request open."""
+        timed = [e for e in entries if entry_end_time(e) > e.started_date_time]
+        if not timed:
+            return None
+        start = min(e.started_date_time for e in entries)
+        end = max(entry_end_time(e) for e in entries)
+        members: dict[tuple[str, str, str], list[HarEntry]] = defaultdict(list)
+        for entry in timed:
+            key = (
+                entry.request.method.upper(),
+                urlparse(entry.request.url).netloc,
+                self.path_template(entry.request.url),
+            )
+            members[key].append(entry)
+        # At one instant, ends come before starts; the zero-length step between adds nothing
+        events = sorted(
+            event
+            for key, requests in members.items()
+            for request in requests
+            for event in (
+                (request.started_date_time, 1, key),
+                (entry_end_time(request), -1, key),
+            )
+        )
+        in_flight: dict[tuple[str, str, str], float] = defaultdict(float)
+        alone: dict[tuple[str, str, str], float] = defaultdict(float)
+        active: dict[tuple[str, str, str], int] = {}
+        opened: dict[tuple[str, str, str], datetime] = {}
+        busy_ms = 0.0
+        previous = start
+        for moment, step, key in events:
+            if active:
+                passed = (moment - previous).total_seconds() * 1000
+                busy_ms += passed
+                if len(active) == 1:
+                    alone[next(iter(active))] += passed
+            previous = moment
+            open_count = active.get(key, 0) + step
+            if open_count and key not in active:
+                opened[key] = moment
+            if open_count:
+                active[key] = open_count
+            else:
+                del active[key]
+                in_flight[key] += (moment - opened[key]).total_seconds() * 1000
+        capture_ms = (end - start).total_seconds() * 1000
+        return ElapsedBreakdown(
+            capture_ms=capture_ms,
+            in_flight_ms=busy_ms,
+            idle_ms=max(capture_ms - busy_ms, 0.0),
+            endpoints=sorted(
+                (
+                    EndpointElapsed(
+                        method=key[0],
+                        domain=key[1],
+                        endpoint=key[2],
+                        request_count=len(requests),
+                        failure_count=sum(self.is_problem(r) for r in requests),
+                        in_flight_ms=in_flight[key],
+                        alone_ms=alone[key],
+                    )
+                    for key, requests in members.items()
+                ),
+                key=lambda e: (-e.alone_ms, -e.in_flight_ms, e.domain, e.endpoint, e.method),
+            ),
+        )
 
     RETRY_MAX_PAUSE_MS = 10_000
     RETRY_TIMEOUT_MIN_MS = 1_000
@@ -3165,6 +3258,7 @@ class HarAnalyzer:
                     url_pattern=pattern,
                     method=method,
                     count=len(reqs),
+                    failure_count=sum(self.is_problem(r) for r in reqs),
                     timings=self._compute_timing_stats([r.time for r in measured]),
                     blocked_timings=stats([r.timings.blocked for r in measured]),
                     dns_timings=stats([r.timings.dns for r in measured]),
@@ -4787,6 +4881,9 @@ class HarAnalyzer:
             text = ", ".join(f"{name} ({n})" for name, n in exceptions.items())
             evidence.append(f"exception: {text}" + (f" at {first_frame}" if first_frame else ""))
         if outcome == RequestOutcome.NETWORK_ERROR:
+            errors = sorted({m.response.error for m in members if m.response.error})
+            if errors:
+                evidence.append(f"browser error: {'; '.join(errors[: self.INCIDENT_SAMPLE_LIMIT])}")
             evidence.append(f"consistent with: {NETWORK_ERROR_HINTS.get(signature, signature)}")
         cluster_evidence = self._incident_cluster_evidence(members, clusters)
         evidence.extend(cluster_evidence)
@@ -5278,6 +5375,7 @@ class HarAnalyzer:
         "server_errors",
         "network_errors",
         "retries",
+        "elapsed",
         "jvm_stall",
         "session",
         "header_size",
@@ -5485,6 +5583,37 @@ class HarAnalyzer:
                 recommendation=(
                     "Often ads or trackers stopped by an ad blocker, DNS filter or firewall. If "
                     "the application needs one of these hosts, treat it as an outage"
+                ),
+            )
+        ]
+
+    ELAPSED_MIN_ALONE_MS = 1_000
+    ELAPSED_MIN_SHARE = 0.2
+
+    def _elapsed_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
+        """Name the endpoint that was the only thing being waited for, if it took long."""
+        elapsed = report.elapsed
+        if elapsed is None or not elapsed.endpoints:
+            return []
+        longest = elapsed.endpoints[0]
+        if longest.alone_ms < max(
+            self.ELAPSED_MIN_ALONE_MS, elapsed.in_flight_ms * self.ELAPSED_MIN_SHARE
+        ):
+            return []
+        failed = f", {longest.failure_count} failed" if longest.failure_count else ""
+        return [
+            KeyFinding(
+                category="elapsed",
+                severity=IssueSeverity.MEDIUM,
+                summary=(
+                    f"For {format_duration_ms(longest.alone_ms)} of the "
+                    f"{format_duration_ms(elapsed.capture_ms)} capture, nothing else was in "
+                    f"progress but {longest.method} {longest.domain}{longest.endpoint} "
+                    f"({longest.request_count} request(s){failed})"
+                ),
+                recommendation=(
+                    "If the page needed it, making it faster shortens the wait directly. "
+                    "Background polling can look the same"
                 ),
             )
         ]
@@ -5990,6 +6119,7 @@ class HarAnalyzer:
             *self._timeout_cluster_findings(report),
             *self._server_error_findings(report),
             *self._retry_findings(report),
+            *self._elapsed_findings(report),
             *self._network_error_findings(report),
             *self._stall_findings(report),
             *self._session_findings(report),
@@ -6311,6 +6441,9 @@ def write_text_atomic(path: Path, text: str) -> None:
     temp_path.replace(path)
 
 
+ELAPSED_TABLE_MAX_ROWS = 5
+
+
 @dataclass(frozen=True)
 class ReportSection:
     """A titled table shared by the terminal and Markdown reports."""
@@ -6433,10 +6566,10 @@ class OutputFormatter:
             self._print_findings_panel(backend_findings, "Key Findings", "yellow")
             console.print()
 
-        incidents = self._incident_section(report)
-        if incidents:
-            self._print_section(incidents)
-            console.print()
+        for section in (self._incident_section(report), self._elapsed_section(report)):
+            if section:
+                self._print_section(section)
+                console.print()
 
         # SECTION 1: METADATA & INFRASTRUCTURE
         self._print_summary(report)
@@ -6505,6 +6638,11 @@ class OutputFormatter:
         if section.footnotes:
             lines.extend(f"- {footnote}" for footnote in section.footnotes)
             lines.append("")
+        return [*lines, *OutputFormatter._md_blocks(section)]
+
+    @staticmethod
+    def _md_blocks(section: ReportSection) -> list[str]:
+        lines: list[str] = []
         for block_heading, block_lines in section.blocks:
             lines.extend([f"**{block_heading}**", ""])
             lines.extend(f"- {line}" for line in block_lines)
@@ -6532,11 +6670,6 @@ class OutputFormatter:
             *self._runtime_evidence_sections(report),
         ):
             self._print_section(section)
-            console.print()
-
-        backend_error_issues = self._filter_backend_error_issues(report.issues)
-        if backend_error_issues:
-            self._print_issues_by_domain(backend_error_issues, title="Backend/API Errors by Host")
             console.print()
 
         backend_perf_issues = self._filter_backend_perf_issues(report.issues)
@@ -6569,6 +6702,33 @@ class OutputFormatter:
     # -------------------------------------------------------------------------
     # Evidence sections shared by terminal and Markdown
     # -------------------------------------------------------------------------
+
+    def _elapsed_section(self, report: HarAnalysisReport) -> ReportSection | None:
+        elapsed = report.elapsed
+        if elapsed is None:
+            return None
+        shown = [e for e in elapsed.endpoints if e.alone_ms > 0][:ELAPSED_TABLE_MAX_ROWS]
+        if not shown:
+            return None
+        return ReportSection(
+            title="Where the Elapsed Time Went",
+            note=(
+                f"Requests were in progress for {format_duration_ms(elapsed.in_flight_ms)} of the "
+                f"{format_duration_ms(elapsed.capture_ms)} capture. Overlapping requests count "
+                "once. Alone = no other endpoint had a request in progress."
+            ),
+            headers=("Request", "Requests", "Failed", "Alone", "In progress"),
+            rows=[
+                (
+                    f"{e.method} {e.domain}{e.endpoint}",
+                    f"{e.request_count:,}",
+                    f"{e.failure_count:,}",
+                    format_duration_ms(e.alone_ms),
+                    format_duration_ms(e.in_flight_ms),
+                )
+                for e in shown
+            ],
+        )
 
     def _slowest_requests_section(self, report: HarAnalysisReport) -> ReportSection | None:
         if not report.slowest_requests:
@@ -7300,18 +7460,24 @@ class OutputFormatter:
         )
 
     def generate_markdown_report(self, report: HarAnalysisReport, har_filename: str) -> str:
-        """Generate a factual markdown report."""
+        """Generate the report: the conclusion first, then the evidence as an appendix."""
         lines: list[str] = []
-        # SECTION 1: METADATA & INFRASTRUCTURE
         lines.extend(self._md_header(har_filename, report))
+        lines.extend(self._md_conclusion(report))
         lines.extend(self._md_key_findings([f for f in report.key_findings if not f.frontend]))
         incidents = self._incident_section(report)
         if incidents:
-            lines.extend(self._md_section(incidents))
-        lines.extend(self._md_hostnames(report))
+            lines.extend(self._md_section(replace(incidents, blocks=())))
+        elapsed = self._elapsed_section(report)
+        if elapsed:
+            lines.extend(self._md_section(elapsed))
+        lines.extend(["---", "", "# Appendix: the evidence", ""])
+        if incidents:
+            lines.extend(["## Incident Evidence and Next Steps", ""])
+            lines.extend(self._md_blocks(incidents))
+        lines.extend(self._md_basis(report))
         lines.extend(self._md_summary(report))
         lines.extend(self._md_infrastructure_details(report))
-        # SECTION 2: PROBLEM ANALYSIS
         lines.extend(self._md_timeout_clusters(report))
         lines.extend(self._md_domain_health(report))
         lines.extend(self._md_outages(report))
@@ -7321,12 +7487,6 @@ class OutputFormatter:
             *self._runtime_evidence_sections(report),
         ):
             lines.extend(self._md_section(section))
-        lines.extend(
-            self._md_issue_group(
-                title="Detected Backend/API Error Issues",
-                issues=self._filter_backend_error_issues(report.issues),
-            )
-        )
         lines.extend(
             self._md_issue_group(
                 title="Detected Backend/API Performance Issues",
@@ -7345,7 +7505,6 @@ class OutputFormatter:
             lines.extend(self._md_section(slowest))
         lines.extend(self._md_server_timings(report))
         lines.extend(self._md_error_bursts(report))
-        # SECTION 3: INFORMATIONAL (FRONT-END)
         frontend_findings = [f for f in report.key_findings if f.frontend]
         frontend_lines = [
             *self._md_findings_list(frontend_findings),
@@ -7354,6 +7513,20 @@ class OutputFormatter:
         ]
         if frontend_lines:
             lines.extend(["## Informational (front-end)", "", *frontend_lines])
+        return "\n".join(lines)
+
+    def print_sections(self, title: str, summary: str, sections: list[ReportSection]) -> None:
+        """Print a titled list of tables to the terminal."""
+        console.print(f"[bold]{rich_escape(title)}[/bold]\n{rich_escape(summary)}\n")
+        for section in sections:
+            self._print_section(section)
+            console.print()
+
+    def markdown_sections(self, title: str, summary: str, sections: list[ReportSection]) -> str:
+        """The same as Markdown."""
+        lines = [f"# {title}", "", summary, ""]
+        for section in sections:
+            lines.extend(self._md_section(section))
         return "\n".join(lines)
 
     def _md_header(self, har_filename: str, report: HarAnalysisReport) -> list[str]:
@@ -7367,13 +7540,45 @@ class OutputFormatter:
         lines.append(f"**Query strings:** {query_note}")
         if report.capture_tool:
             lines.append(f"**Captured with:** {report.capture_tool}")
+        lines.append("")
+        return lines
+
+    def _md_conclusion(self, report: HarAnalysisReport) -> list[str]:
+        """The state of the capture in one paragraph."""
+        if not report.total_requests:
+            return ["## Conclusion", "", "No requests to analyze.", ""]
+        findings = [f for f in report.key_findings if not f.frontend]
+        order = list(IssueSeverity)
+        worst = min((f.severity for f in findings), key=order.index, default=None)
+        verdict = (
+            f"**{worst.value.upper()}: {len(findings)} finding(s).**"
+            if worst
+            else "**No problems found.**"
+        )
+        failed = sum(incident.failure_count for incident in report.incidents)
+        text = f"{verdict} {report.total_requests:,} requests, {failed:,} failed."
+        if report.elapsed:
+            text += (
+                f" Requests were in progress for {format_duration_ms(report.elapsed.in_flight_ms)}"
+                f" of the {format_duration_ms(report.elapsed.capture_ms)} capture."
+            )
+        if report.overall_timings.count:
+            text += (
+                f" Typical response {format_duration_ms(known_ms(report.overall_timings.p50))}, "
+                f"{tail_label(report.overall_timings)} "
+                f"{format_duration_ms(tail_value(report.overall_timings))}."
+            )
+        return ["## Conclusion", "", text, ""]
+
+    def _md_basis(self, report: HarAnalysisReport) -> list[str]:
+        """What the figures cover, and the limits they were judged by."""
+        lines: list[str] = []
         capture_notes = self._capture_note_lines(report)
         if capture_notes:
-            lines.extend(["", "**Capture notes:**", ""])
-            lines.extend(f"- {note}" for note in capture_notes)
-        lines.extend(["", "**Thresholds used:**", ""])
-        lines.extend(f"- {line}" for line in describe_thresholds(report.settings))
-        lines.extend(["", "---", ""])
+            lines.extend(["**Capture notes:**", ""])
+            lines.extend([*(f"- {note}" for note in capture_notes), ""])
+        lines.extend(["**Thresholds used:**", ""])
+        lines.extend([*(f"- {line}" for line in describe_thresholds(report.settings)), ""])
         return lines
 
     def _md_findings_list(self, findings: list[KeyFinding]) -> list[str]:
@@ -7389,13 +7594,6 @@ class OutputFormatter:
         if not findings:
             return []
         return ["## Key Findings", "", *self._md_findings_list(findings)]
-
-    def _md_hostnames(self, report: HarAnalysisReport) -> list[str]:
-        hostnames = self._extract_hostnames(report)
-        lines = ["## Hostnames", ""]
-        lines.extend([f"- {hostname}" for hostname in hostnames])
-        lines.append("")
-        return lines
 
     def _timing_rows(self, report: HarAnalysisReport) -> list[tuple[str, TimingStatistics]]:
         return [
@@ -8180,15 +8378,6 @@ class OutputFormatter:
             f"{format_tail(s.timings)} | {format_tail(s.ttfb_timings)} | "
             f"{format_tail(s.network_total_timings)} |"
         )
-
-    def _filter_backend_error_issues(self, issues: list[DetectedIssue]) -> list[DetectedIssue]:
-        error_types = {
-            IssueType.NETWORK_ERROR,
-            IssueType.SERVER_ERROR,
-            IssueType.CLIENT_ERROR,
-            IssueType.RATE_LIMITED,
-        }
-        return [i for i in issues if i.issue_type in error_types]
 
     def _filter_backend_perf_issues(self, issues: list[DetectedIssue]) -> list[DetectedIssue]:
         perf_types = {
@@ -9249,7 +9438,7 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    try:
+    with _exit_codes(har_file):
         _run_analysis(
             har_file,
             analyzer,
@@ -9263,6 +9452,22 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
             export_events=export_events,
             json_output=json_output,
         )
+
+
+class _OutputError(Exception):
+    """Writing a report or export failed (exit code 4)."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(f"{path}: {reason}")
+        self.path = path
+        self.reason = reason
+
+
+@contextmanager
+def _exit_codes(har_file: Path) -> Generator[None]:
+    """Report any failure while working on ``har_file``, each kind with its own exit code."""
+    try:
+        yield
     except KeyboardInterrupt:
         typer.echo("\nInterrupted", err=True)
         raise typer.Exit(EXIT_INTERRUPTED) from None
@@ -9279,15 +9484,6 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
         logger.exception("Internal error")
         typer.echo(f"Internal error (a bug in har-analyze): {exc!r}", err=True)
         raise typer.Exit(EXIT_INTERNAL_ERROR) from exc
-
-
-class _OutputError(Exception):
-    """Writing a report or export failed (exit code 4)."""
-
-    def __init__(self, path: Path, reason: str) -> None:
-        super().__init__(f"{path}: {reason}")
-        self.path = path
-        self.reason = reason
 
 
 def _write_output(path: Path, write: Callable[[Path], None]) -> None:
@@ -9338,6 +9534,60 @@ def _run_analysis(  # noqa: PLR0913 - one argument per output option
         typer.echo(f"Markdown report written to {output}")
     else:
         formatter.print_report(report)
+
+
+@app.command()
+def compare(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI option
+    before: Path = typer.Argument(..., help="The earlier or good capture"),  # noqa: B008
+    after: Path = typer.Argument(..., help="The later or bad capture"),  # noqa: B008
+    output: Path | None = typer.Option(  # noqa: B008
+        None, "--output", "-o", help="Write the comparison as Markdown to this file"
+    ),
+    json_output: Path | None = typer.Option(  # noqa: B008
+        None, "--json", help="Also write the comparison as JSON to this file"
+    ),
+    expect: list[str] | None = typer.Option(  # noqa: B008
+        None, "--expect", help="Expected response rule STATUS:PATH_GLOB (repeatable)"
+    ),
+    path_rule: list[str] | None = typer.Option(  # noqa: B008
+        None, "--path-rule", help="Template path segments matching REGEX=NAME (repeatable)"
+    ),
+) -> None:
+    """Compare two HAR files: what newly fails, what is fixed, slower or faster."""
+    from .compare import (  # noqa: PLC0415 - it builds on this module
+        compare_reports,
+        comparison_json,
+        comparison_markdown,
+        comparison_sections,
+    )
+
+    setup_logging(verbose=False)
+    try:
+        analyzer = HarAnalyzer(
+            AnalyzerSettings(
+                expected_rules=[*DEFAULT_EXPECTED_RULES, *(expect or [])],
+                path_rules=list(path_rule or []),
+            )
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    reports: list[HarAnalysisReport] = []
+    for har_file in (before, after):
+        with _exit_codes(har_file):
+            reports.append(analyzer.analyze(load_har_file(har_file)))
+    with _exit_codes(after):
+        comparison = compare_reports(reports[0], reports[1], before.name, after.name)
+        if json_output:
+            json_text = comparison_json(comparison)
+            _write_output(json_output, lambda path: write_text_atomic(path, json_text))
+        if output:
+            markdown = comparison_markdown(comparison)
+            _write_output(output, lambda path: write_text_atomic(path, markdown))
+            typer.echo(f"Comparison written to {output}")
+        else:
+            OutputFormatter().print_sections(
+                comparison.title, comparison.headline, comparison_sections(comparison)
+            )
 
 
 def main() -> None:

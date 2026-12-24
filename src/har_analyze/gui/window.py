@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
@@ -45,6 +46,13 @@ from ..cli import (
     load_har_file,
     write_text_atomic,
 )
+from ..compare import (
+    EndpointChange,
+    compare_reports,
+    comparison_json,
+    comparison_markdown,
+)
+from .compare_page import ComparePage
 from .graphs import GraphsPage
 from .rows import RequestRow, RowFilter, build_rows, endpoint_rows, incident_rows
 from .style import Switch, card, style_sheet
@@ -57,6 +65,7 @@ APP_NAME = "HAR Analyze"
 WELCOME_TEXT = "Open a HAR file, or drop one here."
 LOG_SCALE_SETTING = "graphs/log_scale"
 SLOW_SECONDS_SETTING = "analysis/slow_seconds"
+OPEN_FILTER = "HAR files (*.har *.json);;All files (*)"
 EXPORT_FORMATS = {
     ".html": "HTML report (*.html)",
     ".md": "Markdown report (*.md)",
@@ -109,6 +118,15 @@ class AnalysisTask(QRunnable):
             self.signals.finished.emit(self._request, loaded)
 
 
+def _write_text_report(path: Path, markdown: str) -> None:
+    text = markdown
+    if path.suffix.lower() in (".html", ".htm"):
+        document = QTextDocument()
+        document.setMarkdown(markdown)
+        text = document.toHtml()
+    write_text_atomic(path, text)
+
+
 def current_theme() -> Theme:
     """Colors matching the system's light or dark appearance."""
     dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
@@ -120,6 +138,8 @@ class MainWindow(QMainWindow):
 
     analysis_shown = Signal()
     analysis_failed = Signal(str)
+    comparison_shown = Signal()
+    comparison_failed = Signal(str)
 
     def __init__(self, settings: QSettings | None = None) -> None:
         """Create an empty window; ``settings`` remembers choices between runs."""
@@ -134,6 +154,9 @@ class MainWindow(QMainWindow):
         self.summary_page = SummaryPage()
         self.waterfall_page = WaterfallPage(self.theme)
         self.graphs_page = GraphsPage(self.theme)
+        self.compare_page = ComparePage(self.theme)
+        self.other: LoadedCapture | None = None  # what the open capture is compared with
+        self.other_is_before = True
         self.report_text = text_browser()
         self.tabs = QTabWidget()
         self.show_query = Switch("Show query strings")
@@ -141,6 +164,8 @@ class MainWindow(QMainWindow):
         self.export_action = QAction("Export report…", self)
         self._pages = QStackedWidget()
         self._request = 0
+        self._compare_request = 0
+        self._task_count = 0
         self._tasks: dict[int, AnalysisTask] = {}
 
         self.setWindowTitle(APP_NAME)
@@ -206,6 +231,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.summary_page, "Summary")
         self.tabs.addTab(waterfall_card, "Waterfall")
         self.tabs.addTab(self.graphs_page, "Graphs")
+        self.tabs.addTab(self.compare_page, "Compare")
         self.tabs.addTab(report_card, "Full report")
         self.tabs.setDocumentMode(True)
         self.tabs.tabBar().setDrawBase(False)
@@ -214,6 +240,10 @@ class MainWindow(QMainWindow):
         self.graphs_page.host_clicked.connect(self._show_host)
         self.graphs_page.endpoint_clicked.connect(self._show_endpoint)
         self.graphs_page.request_clicked.connect(self._show_request)
+        self.compare_page.choose_clicked.connect(self.choose_other)
+        self.compare_page.swap_clicked.connect(self._swap_comparison)
+        self.compare_page.export_clicked.connect(self.choose_comparison_export)
+        self.compare_page.endpoint_chosen.connect(self._show_compared_endpoint)
         tabs_page = QWidget()
         tabs_page.setObjectName("analysis")
         layout = QVBoxLayout(tabs_page)
@@ -252,24 +282,28 @@ class MainWindow(QMainWindow):
     @Slot()
     def choose_file(self) -> None:
         """Ask for a HAR file."""
-        name, _ = QFileDialog.getOpenFileName(
-            self, "Open HAR file", "", "HAR files (*.har *.json);;All files (*)"
-        )
+        name, _ = QFileDialog.getOpenFileName(self, "Open HAR file", "", OPEN_FILTER)
         if name:
             self.open_capture(Path(name))
 
     def open_capture(self, path: Path) -> None:
         """Analyze ``path`` in the background and show it when done."""
-        self._request += 1
-        settings = AnalyzerSettings(slow_endpoint_ms=self.slow_seconds.value() * 1000)
-        task = AnalysisTask(self._request, path, settings)
+        task = self._new_task(path)
+        self._request = self._task_count
         task.signals.finished.connect(self._show_capture)
         task.signals.failed.connect(self._show_failure)
-        self._tasks[self._request] = task
         self.message.setText(f"Reading {path.name}…")
         self.open_button.hide()
         self._pages.setCurrentIndex(0)
         QThreadPool.globalInstance().start(task)
+
+    def _new_task(self, path: Path) -> AnalysisTask:
+        """Prepare to analyze ``path``; ``_task_count`` is its request number."""
+        self._task_count += 1
+        settings = AnalyzerSettings(slow_endpoint_ms=self.slow_seconds.value() * 1000)
+        task = AnalysisTask(self._task_count, path, settings)
+        self._tasks[self._task_count] = task
+        return task
 
     @Slot(int, object)
     def _show_capture(self, request: int, loaded: LoadedCapture) -> None:
@@ -287,7 +321,12 @@ class MainWindow(QMainWindow):
         self.status.setProperty("status", status)
         self.status.style().polish(self.status)  # style sheet rules depend on the property
         self.headline.setText(describe_capture(loaded.report))
-        if not is_same_capture:
+        if is_same_capture:
+            self._show_comparison()
+        else:
+            self._compare_request = 0  # a comparison still being read belongs to the old capture
+            self.other = None
+            self.compare_page.clear()
             self._show_tab(self.summary_page)
         self._pages.setCurrentIndex(1)
         self.export_action.setEnabled(True)
@@ -312,6 +351,63 @@ class MainWindow(QMainWindow):
     def _markdown(self, loaded: LoadedCapture) -> str:
         formatter = OutputFormatter(show_query=self.show_query.isChecked())
         return formatter.generate_markdown_report(loaded.report, loaded.file_name)
+
+    # ---------------------------------------------------------------- comparing
+
+    @Slot()
+    def choose_other(self) -> None:
+        """Ask for the capture to compare the open one with."""
+        name, _ = QFileDialog.getOpenFileName(self, "Compare with", "", OPEN_FILTER)
+        if name:
+            self.compare_with(Path(name))
+
+    def compare_with(self, path: Path) -> None:
+        """Analyze ``path`` in the background and compare the open capture with it."""
+        task = self._new_task(path)
+        self._compare_request = self._task_count
+        task.signals.finished.connect(self._other_loaded)
+        task.signals.failed.connect(self._other_failed)
+        self.compare_page.show_message(f"Reading {path.name}…")
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _other_loaded(self, request: int, loaded: LoadedCapture) -> None:
+        self._tasks.pop(request, None)
+        if request == self._compare_request:
+            self.other, self.other_is_before = loaded, True
+            self._show_comparison()
+
+    @Slot(int, str)
+    def _other_failed(self, request: int, text: str) -> None:
+        self._tasks.pop(request, None)
+        if request == self._compare_request:
+            self.compare_page.show_message(f"Could not compare with this file. {text}")
+            self.comparison_failed.emit(text)
+
+    @Slot()
+    def _swap_comparison(self) -> None:
+        self.other_is_before = not self.other_is_before
+        self._show_comparison()
+
+    def _show_comparison(self) -> None:
+        if self.loaded is None or self.other is None:
+            return
+        pair = (self.other, self.loaded) if self.other_is_before else (self.loaded, self.other)
+        before, after = pair
+        self.compare_page.show_comparison(
+            compare_reports(before.report, after.report, before.file_name, after.file_name)
+        )
+        self.comparison_shown.emit()
+
+    @Slot(object)
+    def _show_compared_endpoint(self, change: EndpointChange) -> None:
+        if self.loaded is None:
+            return
+        chosen = endpoint_rows(change.method, change.url_pattern, self.loaded.rows)
+        if chosen:
+            self._list_requests(RowFilter(chosen=chosen), change.request)
+        else:
+            self.statusBar().showMessage("The open capture has no request to this endpoint.", 5000)
 
     # ---------------------------------------------------------------- from one tab to another
 
@@ -355,8 +451,16 @@ class MainWindow(QMainWindow):
     @Slot()
     def choose_export(self) -> None:
         """Ask where to save the report, and in which format."""
+        self._choose_export("Export report", "har-report.html", self.export_report)
+
+    @Slot()
+    def choose_comparison_export(self) -> None:
+        """Ask where to save the comparison, and in which format."""
+        self._choose_export("Export comparison", "har-comparison.html", self.export_comparison)
+
+    def _choose_export(self, title: str, suggested: str, export: Callable[[Path], None]) -> None:
         name, chosen = QFileDialog.getSaveFileName(
-            self, "Export report", "har-report.html", ";;".join(EXPORT_FORMATS.values())
+            self, title, suggested, ";;".join(EXPORT_FORMATS.values())
         )
         if not name:
             return
@@ -365,26 +469,31 @@ class MainWindow(QMainWindow):
             suffix = next((s for s, text in EXPORT_FORMATS.items() if text == chosen), ".html")
             path = path.with_suffix(suffix)
         try:
-            self.export_report(path)
+            export(path)
         except OSError as exc:
-            QMessageBox.warning(self, "Export report", str(exc))
+            QMessageBox.warning(self, title, str(exc))
 
     def export_report(self, path: Path) -> None:
         """Write the report as JSON, HTML or Markdown, by the ending of ``path``."""
         if self.loaded is None:
             return
-        suffix = path.suffix.lower()
-        if suffix == ".json":
+        if path.suffix.lower() == ".json":
             text = generate_json_report(
                 self.loaded.report, self.loaded.file_name, show_query=self.show_query.isChecked()
             )
+            write_text_atomic(path, text)
         else:
-            text = self._markdown(self.loaded)
-            if suffix in (".html", ".htm"):
-                document = QTextDocument()
-                document.setMarkdown(text)
-                text = document.toHtml()
-        write_text_atomic(path, text)
+            _write_text_report(path, self._markdown(self.loaded))
+
+    def export_comparison(self, path: Path) -> None:
+        """Write the comparison as JSON, HTML or Markdown, by the ending of ``path``."""
+        comparison = self.compare_page.comparison
+        if comparison is None:
+            return
+        if path.suffix.lower() == ".json":
+            write_text_atomic(path, comparison_json(comparison))
+        else:
+            _write_text_report(path, comparison_markdown(comparison))
 
     # ---------------------------------------------------------------- appearance
 
@@ -413,6 +522,7 @@ class MainWindow(QMainWindow):
         palette.setColor(QPalette.ColorRole.Link, QColor(self.theme.answered))
         QGuiApplication.setPalette(palette)
         self.show_query.set_colors(self.theme.answered, self.theme)
+        self.compare_page.set_theme(self.theme)
         self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
 
     @Slot(bool)

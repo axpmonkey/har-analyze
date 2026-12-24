@@ -21,7 +21,7 @@ MILLISECONDS_BETWEEN_REQUESTS = 50
 TIME_LIMIT_SECONDS = 180
 TOLERANCE = 1e-6  # floating point only
 SECRET = "smoke-test-secret"
-PICTURES = ("summary.png", "waterfall.png", "graphs.png", "full-report.png")
+PICTURES = ("summary.png", "waterfall.png", "graphs.png", "compare.png", "full-report.png")
 
 
 def total_milliseconds(index: int) -> int:

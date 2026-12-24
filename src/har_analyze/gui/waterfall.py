@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..cli import format_bytes, format_duration_ms
-from .rows import Phase, RequestRow, RowFilter, display_name, distinct
+from .rows import Phase, RequestRow, RowFilter, display_name, distinct, log_search_text
 from .style import ChoiceBox, Switch
 from .theme import LIGHT, Theme
 from .widgets import (
@@ -308,6 +308,10 @@ def details_html(row: RequestRow, theme: Theme, *, show_query: bool) -> str:
         ("Body, decoded", format_bytes(row.body_bytes)),
         ("Server IP", row.server_ip),
         ("Connection", row.connection),
+        *(
+            (f"Server says: {name}", format_duration_ms(value))
+            for name, value in row.server_timings.items()
+        ),
         *row.correlation.items(),
         *(("Note", warning) for warning in row.warnings),
     ]
@@ -334,6 +338,9 @@ def details_html(row: RequestRow, theme: Theme, *, show_query: bool) -> str:
         f'<table><tr><td valign="top" style="padding-right:48px">{timing}</td>'
         f'<td valign="top">{pairs(facts)}</td></tr></table>'
     )
+
+
+COPY_TEXT = "Copy for log search"
 
 
 class WaterfallPage(QWidget):
@@ -378,6 +385,12 @@ class WaterfallPage(QWidget):
         self.legend = Legend()
         self.time_scroll = QScrollBar(Qt.Orientation.Horizontal)
         self.details = text_browser()
+        self.copy_button = QPushButton(COPY_TEXT)
+        self.copy_button.setToolTip(
+            "Copy the UTC time, path, status and request IDs to look for in server logs"
+        )
+        self.copy_button.clicked.connect(self._copy_for_log_search)
+        self.details_side = QWidget()
         self.time_view.changed.connect(self._time_view_changed)
         self.time_scroll.valueChanged.connect(self._scrolled)
         self._build_layout()
@@ -426,7 +439,12 @@ class WaterfallPage(QWidget):
         table_layout.addWidget(self.time_scroll)
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(table_side)
-        splitter.addWidget(self.details)
+        details_layout = QHBoxLayout(self.details_side)
+        details_layout.setContentsMargins(0, 0, 8, 0)
+        details_layout.addWidget(self.details, 1)
+        details_layout.addWidget(self.copy_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.details_side.hide()
+        splitter.addWidget(self.details_side)
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([500, 230])
         layout = QVBoxLayout(self)
@@ -542,7 +560,16 @@ class WaterfallPage(QWidget):
         if indexes:
             row = self.model.rows[indexes[0].row()]
             self.details.setHtml(details_html(row, self.theme, show_query=self.show_query))
-        self.details.setVisible(bool(indexes))
+        self.copy_button.setText(COPY_TEXT)
+        self.details_side.setVisible(bool(indexes))
+
+    @Slot()
+    def _copy_for_log_search(self) -> None:
+        indexes: list[QModelIndex] = self.table.selectionModel().selectedRows()
+        if indexes:
+            row = self.model.rows[indexes[0].row()]
+            QGuiApplication.clipboard().setText(log_search_text(row, show_query=self.show_query))
+            self.copy_button.setText("✓ Copied")
 
     # ---------------------------------------------------------------- time axis
 

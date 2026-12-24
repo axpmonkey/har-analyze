@@ -1,6 +1,6 @@
 [project]
 name = "har-analyze"
-version = "0.3.0"
+version = "0.4.0"
 description = "HAR file analyzer with deterministic performance insights"
 readme = "README.md"
 license = "MIT"

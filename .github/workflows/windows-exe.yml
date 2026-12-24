@@ -1,0 +1,77 @@
+# Builds the desktop window as one Windows program and tests it on a made-up capture.
+# By hand: the exe is attached to the run. On a v* tag: it is also published as a release.
+name: Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.14"
+          enable-cache: false
+      - name: Check that the tag is the program's version
+        if: github.ref_type == 'tag'
+        run: grep -qx "__version__ = \"${GITHUB_REF_NAME#v}\"" src/har_analyze/cli.py
+      - name: Install the pinned packages
+        run: |
+          uv venv --python 3.14 .venv
+          uv pip sync --require-hashes packaging/requirements-exe.txt
+      - name: Build
+        run: >
+          .venv/Scripts/pyinstaller --noconfirm --clean --onefile --windowed
+          --name har-analyze-gui --paths src --collect-submodules ijson.backends
+          --log-level WARN packaging/har_analyze_gui.py
+      - name: Test the exe on a made-up capture
+        run: .venv/Scripts/python packaging/smoke_test.py dist/har-analyze-gui.exe smoke
+      - name: Add the licenses
+        run: |
+          .venv/Scripts/python packaging/license_notices.py dist/THIRD-PARTY-LICENSES.txt
+      - name: Write the checksum
+        run: cd dist && sha256sum har-analyze-gui.exe | tee har-analyze-gui.exe.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: har-analyze-gui-windows
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: smoke-test
+          path: smoke/
+          if-no-files-found: ignore
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: har-analyze-gui-windows
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+          --verify-tag --generate-notes

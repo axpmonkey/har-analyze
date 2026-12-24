@@ -1,0 +1,4 @@
+# What the build needs beyond the project's own dependencies. Refresh every pin with:
+#   uv pip compile pyproject.toml packaging/requirements-exe.in --extra gui --universal \
+#     --python-version 3.14 --generate-hashes --upgrade -o packaging/requirements-exe.txt
+pyinstaller>=6.22.3

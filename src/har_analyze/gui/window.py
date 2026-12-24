@@ -1,0 +1,334 @@
+"""The main window: open a capture, read the summary, follow it to the requests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import override
+
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QKeySequence,
+    QTextDocument,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFileDialog,
+    QMainWindow,
+    QMessageBox,
+    QStackedWidget,
+    QTabWidget,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..cli import (
+    EndpointStats,
+    HarAnalysisReport,
+    HarAnalyzer,
+    Incident,
+    OutputFormatter,
+    generate_json_report,
+    load_har_file,
+    write_text_atomic,
+)
+from .graphs import GraphsPage
+from .rows import RequestRow, RowFilter, build_rows, endpoint_rows, incident_rows
+from .summary import SummaryPage
+from .theme import DARK, LIGHT, Theme
+from .waterfall import WaterfallPage
+from .widgets import plain_label, text_browser
+
+APP_NAME = "HAR Analyze"
+WELCOME_TEXT = "Open a HAR file, or drop one here."
+LOG_SCALE_SETTING = "graphs/log_scale"
+EXPORT_FORMATS = {
+    ".html": "HTML report (*.html)",
+    ".md": "Markdown report (*.md)",
+    ".json": "JSON data (*.json)",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedCapture:
+    """What the worker hands back to the window."""
+
+    file_name: str
+    report: HarAnalysisReport
+    rows: list[RequestRow]
+
+
+class AnalysisSignals(QObject):
+    """Results of ``AnalysisTask``: (request number, capture or error text)."""
+
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class AnalysisTask(QRunnable):
+    """Read and analyze a capture off the window's thread."""
+
+    def __init__(self, request: int, path: Path) -> None:
+        """Prepare to read ``path``; ``request`` comes back with the result."""
+        super().__init__()
+        self.setAutoDelete(False)  # the window holds it until its result has been delivered
+        self.signals = AnalysisSignals()
+        self._request, self._path = request, path
+
+    @override
+    def run(self) -> None:
+        try:
+            har = load_har_file(self._path)
+            analyzer = HarAnalyzer()
+            loaded = LoadedCapture(
+                self._path.name, analyzer.analyze(har), build_rows(har, analyzer)
+            )
+        except (ValueError, OSError) as exc:
+            self.signals.failed.emit(self._request, str(exc))
+        except Exception as exc:  # a worker must report every failure or the window waits on
+            self.signals.failed.emit(self._request, f"Unexpected {type(exc).__name__}: {exc}")
+        else:
+            self.signals.finished.emit(self._request, loaded)
+
+
+def current_theme() -> Theme:
+    """Colors matching the system's light or dark appearance."""
+    dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    return DARK if dark else LIGHT
+
+
+class MainWindow(QMainWindow):
+    """Tabs over one capture."""
+
+    analysis_shown = Signal()
+    analysis_failed = Signal(str)
+
+    def __init__(self, settings: QSettings | None = None) -> None:
+        """Create an empty window; ``settings`` remembers choices between runs."""
+        super().__init__()
+        self.settings = settings or QSettings("har-analyze", "har-analyze")
+        self.theme = current_theme()
+        self.loaded: LoadedCapture | None = None
+        self.message = plain_label(WELCOME_TEXT)
+        self.summary_page = SummaryPage()
+        self.waterfall_page = WaterfallPage(self.theme)
+        self.graphs_page = GraphsPage(self.theme)
+        self.report_text = text_browser()
+        self.tabs = QTabWidget()
+        self.show_query = QCheckBox("Show query strings")
+        self.export_action = QAction("Export report…", self)
+        self._pages = QStackedWidget()
+        self._request = 0
+        self._tasks: dict[int, AnalysisTask] = {}
+
+        self.setWindowTitle(APP_NAME)
+        self.resize(1360, 880)
+        self.setAcceptDrops(True)
+        self._build_toolbar()
+        self._build_body()
+        self.graphs_page.log_scale.setChecked(
+            self.settings.value(LOG_SCALE_SETTING, "false") == "true"
+        )
+        self.graphs_page.log_scale.toggled.connect(self._log_scale_toggled)
+        self.waterfall_page.set_appearance(self.theme, show_query=False)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._color_scheme_changed)
+
+    # ---------------------------------------------------------------- layout
+
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main")
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+        open_action = QAction("Open…", self)
+        open_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
+        open_action.triggered.connect(self.choose_file)
+        toolbar.addAction(open_action)
+        self.export_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Save))
+        self.export_action.setEnabled(False)
+        self.export_action.triggered.connect(self.choose_export)
+        toolbar.addAction(self.export_action)
+        toolbar.addSeparator()
+        self.show_query.setToolTip(
+            "Query strings can hold passwords and session tokens. They are hidden here and in "
+            "exports until this is ticked."
+        )
+        self.show_query.toggled.connect(self._show_query_toggled)
+        toolbar.addWidget(self.show_query)
+
+    def _build_body(self) -> None:
+        self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.message.setWordWrap(True)
+        self.tabs.addTab(self.summary_page, "Summary")
+        self.tabs.addTab(self.waterfall_page, "Waterfall")
+        self.tabs.addTab(self.graphs_page, "Graphs")
+        self.tabs.addTab(self.report_text, "Full report")
+        self.summary_page.incident_chosen.connect(self._show_incident)
+        self.summary_page.host_chosen.connect(self._show_host)
+        self.graphs_page.host_clicked.connect(self._show_host)
+        self.graphs_page.endpoint_clicked.connect(self._show_endpoint)
+        self.graphs_page.request_clicked.connect(self._show_request)
+        tabs_page = QWidget()
+        layout = QVBoxLayout(tabs_page)
+        layout.addWidget(self.tabs)
+        self._pages.addWidget(self.message)
+        self._pages.addWidget(tabs_page)
+        self.setCentralWidget(self._pages)
+
+    # ---------------------------------------------------------------- opening a capture
+
+    @Slot()
+    def choose_file(self) -> None:
+        """Ask for a HAR file."""
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Open HAR file", "", "HAR files (*.har *.json);;All files (*)"
+        )
+        if name:
+            self.open_capture(Path(name))
+
+    def open_capture(self, path: Path) -> None:
+        """Analyze ``path`` in the background and show it when done."""
+        self._request += 1
+        task = AnalysisTask(self._request, path)
+        task.signals.finished.connect(self._show_capture)
+        task.signals.failed.connect(self._show_failure)
+        self._tasks[self._request] = task
+        self.message.setText(f"Reading {path.name}…")
+        self._pages.setCurrentIndex(0)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _show_capture(self, request: int, loaded: LoadedCapture) -> None:
+        self._tasks.pop(request, None)
+        if request != self._request:
+            return  # another capture was opened in the meantime
+        self.loaded = loaded
+        self.setWindowTitle(f"{loaded.file_name} - {APP_NAME}")
+        self.waterfall_page.show_rows(loaded.rows)
+        self.graphs_page.show_capture(loaded.rows, loaded.report)
+        self._show_texts(loaded)
+        self.tabs.setCurrentWidget(self.summary_page)
+        self._pages.setCurrentIndex(1)
+        self.export_action.setEnabled(True)
+        self.analysis_shown.emit()
+
+    @Slot(int, str)
+    def _show_failure(self, request: int, text: str) -> None:
+        self._tasks.pop(request, None)
+        if request != self._request:
+            return
+        self.loaded = None
+        self.export_action.setEnabled(False)
+        self.message.setText(f"Could not analyze this file.\n\n{text}\n\n{WELCOME_TEXT}")
+        self.setWindowTitle(APP_NAME)
+        self.analysis_failed.emit(text)
+
+    def _show_texts(self, loaded: LoadedCapture) -> None:
+        self.summary_page.show_report(loaded.report, self.theme)
+        self.report_text.setMarkdown(self._markdown(loaded))
+
+    def _markdown(self, loaded: LoadedCapture) -> str:
+        formatter = OutputFormatter(show_query=self.show_query.isChecked())
+        return formatter.generate_markdown_report(loaded.report, loaded.file_name)
+
+    # ---------------------------------------------------------------- from one tab to another
+
+    def _list_requests(self, row_filter: RowFilter, chosen_label: str = "") -> None:
+        self.tabs.setCurrentWidget(self.waterfall_page)
+        self.waterfall_page.apply_filter(row_filter, chosen_label)
+
+    @Slot(object)
+    def _show_incident(self, incident: Incident) -> None:
+        if self.loaded:
+            chosen = incident_rows(incident, self.loaded.rows)
+            label = f"{incident.signature} from {incident.domain}{incident.endpoint}"
+            self._list_requests(RowFilter(chosen=chosen), label)
+
+    @Slot(object)
+    def _show_endpoint(self, endpoint: EndpointStats) -> None:
+        if self.loaded:
+            chosen = endpoint_rows(endpoint.method, endpoint.url_pattern, self.loaded.rows)
+            self._list_requests(
+                RowFilter(chosen=chosen), f"{endpoint.method} {endpoint.url_pattern}"
+            )
+
+    @Slot(object)
+    def _show_host(self, host: str) -> None:
+        self._list_requests(RowFilter(host=host))
+
+    @Slot(int)
+    def _show_request(self, entry_index: int) -> None:
+        self.tabs.setCurrentWidget(self.waterfall_page)
+        self.waterfall_page.select_request(entry_index)
+
+    # ---------------------------------------------------------------- export
+
+    @Slot()
+    def choose_export(self) -> None:
+        """Ask where to save the report, and in which format."""
+        name, chosen = QFileDialog.getSaveFileName(
+            self, "Export report", "har-report.html", ";;".join(EXPORT_FORMATS.values())
+        )
+        if not name:
+            return
+        path = Path(name)
+        if not path.suffix:
+            suffix = next((s for s, text in EXPORT_FORMATS.items() if text == chosen), ".html")
+            path = path.with_suffix(suffix)
+        try:
+            self.export_report(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export report", str(exc))
+
+    def export_report(self, path: Path) -> None:
+        """Write the report as JSON, HTML or Markdown, by the ending of ``path``."""
+        if self.loaded is None:
+            return
+        suffix = path.suffix.lower()
+        if suffix == ".json":
+            text = generate_json_report(
+                self.loaded.report, self.loaded.file_name, show_query=self.show_query.isChecked()
+            )
+        else:
+            text = self._markdown(self.loaded)
+            if suffix in (".html", ".htm"):
+                document = QTextDocument()
+                document.setMarkdown(text)
+                text = document.toHtml()
+        write_text_atomic(path, text)
+
+    # ---------------------------------------------------------------- appearance
+
+    @Slot()
+    def _show_query_toggled(self) -> None:
+        self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
+        if self.loaded:
+            self.report_text.setMarkdown(self._markdown(self.loaded))
+
+    @Slot(bool)
+    def _log_scale_toggled(self, enabled: bool) -> None:
+        self.settings.setValue(LOG_SCALE_SETTING, "true" if enabled else "false")
+
+    @Slot()
+    def _color_scheme_changed(self) -> None:
+        self.theme = current_theme()
+        self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
+        self.graphs_page.set_theme(self.theme)
+        if self.loaded:
+            self._show_texts(self.loaded)
+
+    @override
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    @override
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.acceptProposedAction()
+            self.open_capture(paths[0])

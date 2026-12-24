@@ -131,6 +131,29 @@ Other headers your application uses for credentials must be added to the list. W
 sanitised file can no longer show: session-cookie and backend-route evidence (needs
 `Cookie`/`Set-Cookie`), and which tier wrote an error page (needs the response body).
 
+## Desktop window
+
+The optional desktop window shows a capture instead of printing it. Captures are analysed on
+your computer and never leave it.
+
+```bash
+uv tool install ".[gui]"          # from the clone made under Install
+har-analyze-gui capture.har
+```
+
+Without a file name it opens empty; use **Open** or drop a HAR file on it.
+
+| Tab | What it shows |
+| --- | --- |
+| Summary | The findings, the headline figures, failures grouped by endpoint, and every host. Double-click a row to see its requests. |
+| Waterfall | Every request on a shared time axis, split into the phases listed under [Reading the report](#reading-the-report). Sort, search, filter and zoom; click a request for its details. |
+| Graphs | Response times and request counts over time, where each host's time goes, and the slowest endpoints. Click a point or bar to see its requests. |
+| Full report | The same report as the command line, which can be exported as HTML, Markdown or JSON. |
+
+The window uses the default thresholds; to change them, use the command line options below.
+Failed requests are red. Hatching marks time the capture records but does not split into phases.
+Query strings are hidden, here and in exports, until **Show query strings** is ticked.
+
 ## Options
 
 ```text

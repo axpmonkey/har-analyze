@@ -15,8 +15,17 @@ dependencies = [
 [project.scripts]
 har-analyze = "har_analyze:main"
 
+[project.gui-scripts]
+har-analyze-gui = "har_analyze.gui.app:main"
+
 [project.optional-dependencies]
+gui = [
+    "numpy",
+    "pyqtgraph",
+    "pyside6-essentials",
+]
 dev = [
+    "har-analyze[gui]",
     "ruff",
     "basedpyright",
     "pytest",

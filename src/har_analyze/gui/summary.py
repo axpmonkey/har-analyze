@@ -1,0 +1,269 @@
+"""The summary tab: is anything wrong, what is it, and where to look next."""
+
+from __future__ import annotations
+
+from html import escape
+
+from PySide6.QtCore import QModelIndex, Qt, Signal, Slot
+from PySide6.QtWidgets import QHBoxLayout, QSplitter, QTableView, QVBoxLayout, QWidget
+
+from ..cli import (
+    DomainAnalysis,
+    DomainHealth,
+    HarAnalysisReport,
+    Incident,
+    IssueSeverity,
+    KeyFinding,
+    PageSummary,
+    format_bytes,
+    format_duration_ms,
+    known_ms,
+    tail_label,
+    tail_value,
+)
+from .theme import Theme
+from .widgets import (
+    Column,
+    FigureTile,
+    RowsModel,
+    heading_label,
+    plain_label,
+    table_view,
+    text_browser,
+)
+
+SEVERITY_ORDER = tuple(IssueSeverity)  # worst first
+SEVERITY_TEXT = {
+    IssueSeverity.CRITICAL: "✖ Critical",
+    IssueSeverity.HIGH: "▲ High",
+    IssueSeverity.MEDIUM: "◆ Medium",
+    IssueSeverity.LOW: "● Low",
+}
+SERIOUS = frozenset({IssueSeverity.CRITICAL, IssueSeverity.HIGH})
+HEALTH_TEXT = {
+    DomainHealth.CRITICAL: "✖ Critical",
+    DomainHealth.DEGRADED: "▲ Degraded",
+    DomainHealth.HEALTHY: "✓ Healthy",
+}
+HEALTH_RANK = {health: rank for rank, health in enumerate(DomainHealth)}
+BOTTLENECK_TEXT = {"wait": "waiting for server", "network": "network", "client": "browser"}
+
+
+def verdict(report: HarAnalysisReport) -> tuple[str, bool]:
+    """One line on the state of the capture, and whether it is serious."""
+    if not report.total_requests:
+        return "No requests to analyze", False
+    findings = [finding for finding in report.key_findings if not finding.frontend]
+    if not findings:
+        return "✓ No problems found", False
+    worst = min((finding.severity for finding in findings), key=SEVERITY_ORDER.index)
+    count = len(findings)
+    noun = "finding" if count == 1 else "findings"
+    return f"{SEVERITY_TEXT[worst]}: {count} {noun}", worst in SERIOUS
+
+
+def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
+    """Findings in the report's own order, then page loads and general page advice."""
+
+    def finding(item: KeyFinding) -> str:
+        color = theme.failed if item.severity in SERIOUS else theme.text
+        return (
+            f'<p><b><span style="color:{color}">{SEVERITY_TEXT[item.severity]}</span></b> '
+            f"{escape(item.summary)}<br>"
+            f'<span style="color:{theme.muted_text}">Next: {escape(item.recommendation)}</span></p>'
+        )
+
+    backend = [finding(item) for item in report.key_findings if not item.frontend]
+    advice = [finding(item) for item in report.key_findings if item.frontend]
+    parts = ["<h3>Findings</h3>", *(backend or ["<p>Nothing stands out in this capture.</p>"])]
+    if report.pages:
+        parts += ["<h3>Page loads</h3>", _pages_html(report.pages, theme)]
+    if advice:
+        parts += ["<h3>Front-end advice</h3>", *advice]
+    return "".join(parts)
+
+
+def _pages_html(pages: list[PageSummary], theme: Theme) -> str:
+    rows = "".join(
+        f"<p>{escape(page.title or page.page_id)}<br>"
+        f'<span style="color:{theme.muted_text}">'
+        f"content ready {format_duration_ms(page.dom_content_loaded_ms)}, "
+        f"loaded {format_duration_ms(page.load_ms)}, "
+        f"{page.request_count:,} requests, {page.failed_count:,} failed</span></p>"
+        for page in pages
+    )
+    return rows
+
+
+class SummaryPage(QWidget):
+    """Headline figures, findings, and tables that lead to the requests behind them."""
+
+    incident_chosen = Signal(object)  # Incident
+    host_chosen = Signal(object)  # host name
+
+    def __init__(self) -> None:
+        """Create an empty page."""
+        super().__init__()
+        self.verdict = heading_label("")
+        font = self.verdict.font()
+        font.setPointSizeF(font.pointSizeF() * 1.4)
+        self.verdict.setFont(font)
+        self.requests = FigureTile("Requests")
+        self.failed = FigureTile("Failed")
+        self.typical = FigureTile("Typical response")
+        self.tail = FigureTile("Slow responses")
+        self.transferred = FigureTile("Transferred")
+        self.duration = FigureTile("Capture length")
+        self.findings = text_browser()
+        self.incident_model: RowsModel[Incident] = RowsModel(_incident_columns())
+        self.incidents: QTableView = table_view(self.incident_model)
+        self.incident_title = heading_label("")
+        self.host_model: RowsModel[DomainAnalysis] = RowsModel(_host_columns())
+        self.hosts: QTableView = table_view(self.host_model)
+        self.incidents.doubleClicked.connect(self._incident_activated)
+        self.incidents.activated.connect(self._incident_activated)
+        self.hosts.doubleClicked.connect(self._host_activated)
+        self.hosts.activated.connect(self._host_activated)
+        for table in (self.incidents, self.hosts):
+            table.horizontalHeader().setStretchLastSection(True)
+        self._build_layout()
+
+    def _build_layout(self) -> None:
+        tiles = QHBoxLayout()
+        for tile in (
+            *(self.requests, self.failed, self.typical),
+            *(self.tail, self.transferred, self.duration),
+        ):
+            tiles.addWidget(tile, 1)
+        tables = QWidget()
+        tables_layout = QVBoxLayout(tables)
+        tables_layout.setContentsMargins(0, 0, 0, 0)
+        tables_layout.addWidget(self.incident_title)
+        tables_layout.addWidget(self.incidents, 1)
+        tables_layout.addWidget(heading_label("Hosts"))
+        tables_layout.addWidget(self.hosts, 1)
+        tables_layout.addWidget(plain_label("Double-click a row to see its requests."))
+        body = QSplitter(Qt.Orientation.Horizontal)
+        body.addWidget(self.findings)
+        body.addWidget(tables)
+        body.setSizes([560, 720])
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.verdict)
+        layout.addLayout(tiles)
+        layout.addWidget(body, 1)
+
+    def show_report(self, report: HarAnalysisReport, theme: Theme) -> None:
+        """Show ``report``."""
+        text, is_serious = verdict(report)
+        self.verdict.setText(text)
+        self.verdict.setStyleSheet(f"color: {theme.failed}" if is_serious else "")
+        self._show_figures(report, theme)
+        self.findings.setHtml(findings_html(report, theme))
+        failures = sum(incident.failure_count for incident in report.incidents)
+        self.incident_title.setText(f"Failed requests, grouped by endpoint ({failures:,})")
+        self.incident_model.set_rows(report.incidents)
+        self.host_model.set_rows(report.domains)
+        self.incidents.resizeColumnsToContents()
+        self.hosts.resizeColumnsToContents()
+
+    def _show_figures(self, report: HarAnalysisReport, theme: Theme) -> None:
+        total = report.total_requests
+        streams = len(report.long_lived_connections)
+        self.requests.show_figure(
+            f"{total:,}",
+            f"to {len(report.domains):,} hosts"
+            + (f", plus {streams:,} long-lived" if streams else ""),
+        )
+        failed = sum(domain.failed_requests for domain in report.domains)
+        aborted = report.aborted_request_count
+        remark = f"{failed / total * 100:.1f}% of requests" if total else ""
+        if aborted:
+            remark += f", {aborted:,} cancelled"
+        self.failed.show_figure(f"{failed:,}", remark, color=theme.failed if failed else "")
+        timings = report.overall_timings
+        measured = f"of {timings.count:,} measured" if timings.count else "nothing measured"
+        self.typical.show_figure(format_duration_ms(known_ms(timings.p50)), f"median {measured}")
+        self.tail.show_figure(
+            format_duration_ms(tail_value(timings) if timings.count else -1.0),
+            f"{tail_label(timings)}, longest {format_duration_ms(known_ms(timings.max))}",
+        )
+        unknown = report.transfer_unknown_count
+        self.transferred.show_figure(
+            format_bytes(report.total_bytes_transferred),
+            f"{unknown:,} of unknown size" if unknown else "headers and bodies received",
+        )
+        if report.capture_start and report.capture_end:
+            length = (report.capture_end - report.capture_start).total_seconds() * 1000
+            started = report.capture_start.isoformat(sep=" ", timespec="seconds")
+            self.duration.show_figure(format_duration_ms(length), f"from {started}")
+        else:
+            self.duration.show_figure("-")
+
+    @Slot(QModelIndex)
+    def _incident_activated(self, index: QModelIndex) -> None:
+        self.incident_chosen.emit(self.incident_model.rows[index.row()])
+
+    @Slot(QModelIndex)
+    def _host_activated(self, index: QModelIndex) -> None:
+        self.host_chosen.emit(self.host_model.rows[index.row()].domain)
+
+
+def _incident_columns() -> list[Column[Incident]]:
+    return [
+        Column(
+            "Severity",
+            lambda i: SEVERITY_TEXT[i.severity],
+            lambda i: SEVERITY_ORDER.index(i.severity),
+            is_number=False,
+        ),
+        Column(
+            "Failed",
+            lambda i: f"{i.failure_count:,} of {i.endpoint_request_count:,}",
+            lambda i: i.failure_count,
+        ),
+        Column(
+            "Result",
+            lambda i: i.signature.replace("_", " "),
+            lambda i: i.signature,
+            is_number=False,
+        ),
+        Column(
+            "Request",
+            lambda i: f"{i.method} {i.domain}{i.endpoint}",
+            lambda i: f"{i.domain}{i.endpoint}",
+            is_number=False,
+        ),
+    ]
+
+
+def _host_columns() -> list[Column[DomainAnalysis]]:
+    def tail(host: DomainAnalysis) -> float:
+        return tail_value(host.timing_stats) if host.timing_stats.count else -1.0
+
+    return [
+        Column("Host", lambda h: h.domain, lambda h: h.domain, is_number=False),
+        Column(
+            "Health",
+            lambda h: HEALTH_TEXT[h.health],
+            lambda h: HEALTH_RANK[h.health],
+            is_number=False,
+        ),
+        Column("Requests", lambda h: f"{h.total_requests:,}", lambda h: h.total_requests),
+        Column("Failed", lambda h: f"{h.failed_requests:,}", lambda h: h.failed_requests),
+        Column(
+            "Median",
+            lambda h: format_duration_ms(known_ms(h.timing_stats.p50)),
+            lambda h: h.timing_stats.p50,
+        ),
+        Column(
+            "Tail",
+            lambda h: format_duration_ms(tail(h)),
+            lambda h: tail(h) if h.timing_stats.count else None,
+        ),
+        Column(
+            "Most time in",
+            lambda h: BOTTLENECK_TEXT.get(h.dominant_bottleneck, "-"),
+            lambda h: h.dominant_bottleneck,
+            is_number=False,
+        ),
+    ]

@@ -1,75 +1,205 @@
 # HAR Analyze
 
-HAR Analyze reads an HTTP Archive (HAR) file exported from a browser or proxy and reports
-the failed requests, slow endpoints and network timing in it, with the time windows and
-request details you need to find the same requests in server logs. Use it as a command, or as a
-[desktop window](#desktop-window) with a summary, a waterfall of every request, and graphs. It
-runs locally and never contacts the servers in the capture.
+HAR Analyze turns a browser's network recording (a HAR file) into answers: which requests
+failed, which were slow, and whether the time went to the server, the network or the browser. It
+gives the exact times and request details you need to find the same requests in server logs.
 
-## What it reads
+It comes in two forms that share the same analysis, so their figures always agree:
 
-**Format:** HAR 1.2. Files that declare HAR 1.1 also load (the fields used are the same).
-Files of any size are streamed: one entry is held as raw JSON at a time.
+- **A desktop window**, `har-analyze-gui`, with a summary, a waterfall of every request, graphs
+  and the full report. On Windows it is one `.exe` with nothing to install.
+- **A command**, `har-analyze`, for terminals, scripts and custom thresholds.
 
-**Supported browsers:**
+Everything runs on your computer. HAR Analyze never uploads a capture and never contacts the
+servers in it.
 
-| Browser | Minimum version |
+![The Waterfall tab: requests on a shared time axis, two of them failed with status 504 after about 2 seconds, and the phase times of the selected one](docs/waterfall.png)
+
+*A made-up checkout page: the shipping quote times out twice after about 2 s, then succeeds.*
+
+**Contents:** [Windows program](#get-started-the-windows-program) ·
+[Record a HAR file](#record-a-har-file) · [Using the window](#using-the-window) ·
+[Finding the cause](#finding-the-cause) · [Run with uv](#run-from-a-terminal-with-uv) ·
+[Command line](#command-line) · [Reading the figures](#reading-the-figures) ·
+[Sharing safely](#before-you-share-a-har-file) · [Supported captures](#supported-captures) ·
+[Limits](#limits)
+
+## Get started: the Windows program
+
+1. Download `har-analyze-gui.exe` from the
+   [latest release](https://github.com/axpmonkey/har-analyze/releases/latest).
+2. Double-click it. Python is not needed, and nothing is installed.
+3. Select **Open** and choose a HAR file, or drop one on the window.
+
+No HAR file yet? See [Record a HAR file](#record-a-har-file).
+
+**If Windows SmartScreen warns you:** the program is not code-signed, so Windows may not recognise
+it the first time. To check your download, run this in PowerShell in the download folder and
+compare the result with the `har-analyze-gui.exe.sha256` file in the same release:
+
+```powershell
+Get-FileHash .\har-analyze-gui.exe -Algorithm SHA256
+```
+
+If they match, choose **More info**, then **Run anyway**.
+
+**To open a capture from PowerShell**, give its path, in quotes if it contains spaces:
+
+```powershell
+.\har-analyze-gui.exe "C:\captures\slow login.har"
+```
+
+The program needs 64-bit Windows. It is the window only; for the `har-analyze` command, or on
+macOS and Linux, [run it with uv](#run-from-a-terminal-with-uv).
+
+## Record a HAR file
+
+Open the developer tools **before** you reproduce the problem: the browser records only while they
+are open.
+
+| Browser | Steps |
 | --- | --- |
-| Chrome | 158 |
-| Microsoft Edge | 158 |
-| Firefox | 141 |
-| Safari (WebKit) | 26 |
+| Chrome, Edge | Press **F12** (**Cmd+Option+I** on macOS) and select **Network**. Tick **Preserve log**. Reproduce the problem, then select the download arrow (**Export HAR**). |
+| Firefox | Press **F12** (**Cmd+Option+I** on macOS) and select **Network**. In the gear menu, tick **Persist Logs**. Reproduce the problem, then right-click any request and choose **Save All As HAR**. |
+| Safari | Turn on the web developer features in Safari's **Advanced** settings. Choose **Develop > Show Web Inspector**, select **Network** and turn on **Preserve Log**. Reproduce the problem, then select **Export**. |
 
-Each producer records some things differently, and some things not at all. HAR Analyze
-normalises what it can (below) and lists the rest under [Limits](#limits).
+For a capture that is worth analysing:
 
-| Producer behaviour | How HAR Analyze handles it |
+- **Keep the log across pages.** Without *Preserve log*, a redirect or sign-in erases the requests
+  before it.
+- **Know whether the cache matters.** Tick **Disable cache** to see a first visit; leave it off to
+  see what a returning user gets.
+- **Record only the problem.** A short capture is easier to read and holds less private data.
+- **Note the time and what you clicked**, so you can match the capture to server logs.
+
+> A HAR file can contain passwords and session cookies. Read
+> [Before you share a HAR file](#before-you-share-a-har-file) before you send one to anybody.
+
+## Using the window
+
+The line above the tabs always shows the most serious level of finding, the number of requests and
+the time they span, the longest request, the bytes transferred, and the tool that made the capture.
+
+### Summary: what is wrong
+
+Start here. The tiles show the headline figures: requests, failures, typical (median) and slow
+(tail) response times, bytes transferred and capture length. Below them:
+
+- **Findings**, each with a suggested next step. Page load times and front-end advice follow when
+  the capture has them.
+- **Failed requests, grouped by endpoint**, so one broken service is one line and not fifty.
+- **Hosts**, with each one's health, failures, response times and where most of its time goes.
+
+Double-click a row in either table to list the requests behind it on the Waterfall tab.
+
+### Waterfall: what happened, in order
+
+Every request is one row on a shared time axis. Its bar is split by colour into the
+[phases](#reading-the-figures) of the request. Failed requests are red. Hatching marks time that
+the capture records but does not explain.
+
+| To | Do this |
 | --- | --- |
-| Playwright records a failed request with status `-1` and `_failureText` | read as "no response" with that error |
-| Chrome writes a negative `bodySize` when nothing was transferred | read as "not recorded" |
-| Chrome records uploads with `bodySize: 0` and no `postData` | size taken from the request's `Content-Length` |
-| Chrome puts the server port in `connection` | the socket ID in `_connectionId` is used instead |
-| Playwright writes a made-up `ssl` time on plain HTTP and counts TLS twice in `time` on HTTPS | `ssl` ignored on HTTP, total recomputed (shown as a corrected duration) |
-| mitmproxy records `connect` without TLS | TLS added back, so `connect` includes TLS as HAR 1.2 specifies |
-| mitmproxy writes the compressed size in `content.size` | decoded size is `bodySize + content.compression` |
-| Producers name the protocol `h2`, `http/2.0`, `HTTP/2.0`, `h3` … | shown as `HTTP/1.1`, `HTTP/2` or `HTTP/3` |
-| Error texts differ: `net::ERR_*` (Chromium), `NS_*` (Firefox), English sentences (WebKit, mitmproxy) | mapped to one set of categories |
+| Find requests | Type part of a URL, status, IP address or correlation ID |
+| Narrow the list | Choose a host or type, or switch on **Failures only** |
+| Sort | Click a column heading |
+| See one request in full | Click it: phase times, status or error, protocol, sizes, server IP, connection and correlation IDs |
+| Zoom in time | Hold **Ctrl** (**⌘** on macOS) and scroll over the bars, or use **-** and **+** |
+| See every listed request again | Select **Fit** |
 
-## Install
+### Graphs: patterns over time
 
-**Windows, without installing anything:** download `har-analyze-gui.exe` from the
-[releases page](https://github.com/axpmonkey/har-analyze/releases) and run it. This is the
-[desktop window](#desktop-window) only; for the command line, install as below.
+- **Response time by start time** shows whether slowness is constant, comes in bursts or grows.
+  **Log scale** keeps fast and very slow requests readable together.
+- **Requests started** shows bursts, and whether failures cluster.
+- **Where the time goes, by host** splits each host's time into phases.
+- **Slowest endpoints** compares the median wait with the tail: a large difference means an
+  endpoint that is usually fine and sometimes slow.
 
-**Command line, on any system:** you need [uv](https://docs.astral.sh/uv/getting-started/installation/). uv provides
-Python 3.14 or 3.15 if it is not already installed.
+Click a point or bar to see its requests. Scroll to zoom in time and drag to move.
+
+### Full report and export
+
+**Full report** is the detailed report that the command writes. **Export report** saves it as HTML,
+Markdown or JSON.
+
+Query-string values are hidden in the window and in exports because they often hold tokens. **Show
+query strings** reveals them, in exports too. The search box looks in query strings even while
+they are hidden.
+
+The window uses the default thresholds; to change them, use the [command line](#command-line). It
+follows the system's light or dark appearance.
+
+## Finding the cause
+
+Start with the largest phase of the slow requests. These are places to look, not proof: a browser
+sees only its own side of the connection.
+
+| What you see | What it often means | Where to look next |
+| --- | --- | --- |
+| **Wait (TTFB)** dominates | The application, a database or a proxy on the way is slow, or the round trip is long | Server and proxy logs for the same time window |
+| **Wait** is similar on every request to a host, even small static files | Network distance or a slow proxy, more than the application | Compare with **TCP connect**, which is about one round trip |
+| **Receive** dominates | A large body, a slow link, or a server that streams its answer | Response size, compression, paging |
+| **Queued** is long | The browser held the request back, often because all its HTTP/1.1 connections to that host were busy | Requests running at the same moment; HTTP/2 |
+| **DNS**, **TCP connect** or **TLS** on many requests to one host | Connections are not being reused | Keep-alive settings on the server and each proxy |
+| Several failures with nearly the same duration | A timeout somewhere on the path | Timeout settings with that length |
+| Failures on different endpoints at the same moment | Something they share failed | The shared proxy, server or database |
+| Status 0 with a network error | No usable response reached the browser | The error category; firewalls, certificates, ad blockers |
+| A gap with no requests | The browser was busy, or waiting for the user | JavaScript work, in the browser's own profiler |
+
+To match a request with server logs, use its start time, path and any correlation ID. The times come
+from the browser's clock, so allow for a difference with the server's.
+
+## Run from a terminal with uv
+
+Use this on macOS or Linux, or on Windows when you want the command as well. You need
+[uv](https://docs.astral.sh/uv/getting-started/installation/), which provides Python 3.14 or 3.15 if
+necessary, and Git.
+
+**Install the command and the window:**
+
+```bash
+uv tool install "har-analyze[gui] @ git+https://github.com/axpmonkey/har-analyze"
+```
+
+Then, from any folder:
+
+```bash
+har-analyze-gui capture.har        # open the window
+har-analyze analyze capture.har    # print the report in the terminal
+```
+
+If the commands are not found, run `uv tool update-shell` and open a new terminal.
+
+| To | Run |
+| --- | --- |
+| Install the command without the window | `uv tool install "har-analyze @ git+https://github.com/axpmonkey/har-analyze"` |
+| Try it once without installing | `uvx --from "git+https://github.com/axpmonkey/har-analyze" har-analyze analyze capture.har` |
+| Update | `uv tool upgrade har-analyze` |
+| Remove | `uv tool uninstall har-analyze` |
+
+To work on the code, run it from a clone:
 
 ```bash
 git clone https://github.com/axpmonkey/har-analyze.git
 cd har-analyze
-uv tool install .
-har-analyze --version
+uv run --extra gui har-analyze-gui capture.har
+uv run har-analyze analyze capture.har
 ```
 
-`uv tool install` puts `har-analyze` on your PATH. To run it from the clone without
-installing, use `uv run har-analyze …` instead. To get the desktop window as well, install with
-`uv tool install ".[gui]"`. Installing needs internet access; analysing a file does not.
+Installing needs internet access; analysing a file does not.
 
-## Quick start
-
-1. In Chrome, open DevTools (**Cmd+Option+I** on macOS, **Ctrl+Shift+I** elsewhere),
-   select **Network**, and tick **Preserve log**.
-2. Reproduce the problem.
-3. Click the download arrow (**Export HAR…**) and save the file, for example `capture.har`.
-4. Run:
+## Command line
 
 ```bash
-har-analyze analyze capture.har            # report in the terminal
-har-analyze analyze capture.har -o report.md   # full report as Markdown
-har-analyze analyze capture.har --brief    # compact Markdown summary (at most 5 KiB)
+har-analyze analyze capture.har                 # report in the terminal
+har-analyze analyze capture.har -o report.md    # full report as Markdown
+har-analyze analyze capture.har --brief         # short Markdown summary, at most 5 KiB
+har-analyze analyze capture.har --json out.json # also write every figure as JSON
+har-analyze analyze capture.har --slow-ms 2000  # call an endpoint slow above 2 s, not 10 s
 ```
 
-This is the beginning of `--brief` for a sample capture (shortened):
+The beginning of `--brief` for a sample capture (shortened):
 
 ```text
 # HAR brief: capture.har
@@ -93,8 +223,72 @@ This is the beginning of `--brief` for a sample capture (shortened):
 | GET localhost:18080/api/delay | 11 | 1,509 (max) | 7 | 2,010 |
 ```
 
-Start with **Key Findings** and **Incidents**: every failed request is in exactly one
-incident, with the browser-clock window to search in server logs and which logs to open.
+Start with **Key Findings** and **Incidents**. Every failed request is in exactly one incident, with
+the time window to search in server logs and which logs to open.
+
+### Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `-o, --output FILE` | terminal | Write the report as Markdown to FILE. With `--brief`, writes the brief. |
+| `--brief` | off | Compact Markdown summary, at most 5 KiB; leaves out front-end advice. |
+| `--json FILE` | – | Also write the full report as JSON (schema version 1). URLs are redacted as in the report. |
+| `--export-events FILE` | – | Also write one JSON event per request (JSON Lines), with UTC timestamps, path templates and no query strings. |
+| `-t, --timezone ZONE` | as recorded | Show timestamps in `UTC`, `local` or an IANA zone such as `America/New_York`. |
+| `--local-time` | off | Same as `--timezone local`. Cannot be combined with `--timezone`. |
+| `--show-query` | off | Show query strings and fragments unredacted in the report and JSON (events still omit them). |
+| `--expect STATUS:PATH_GLOB` | see below | Treat a response as normal, e.g. `--expect "401:/api/session"`; repeatable. `STATUS` is a code or a class like `3xx`. |
+| `--no-default-expect` | off | Drop the built-in rules `401:/SASLogon/*`, `3xx:/SASLogon/*`, `404:*/favicon.ico`. |
+| `--path-rule REGEX=NAME` | – | Group path segments that fully match REGEX as `{NAME}`; repeatable. UUIDs, numbers and long hex IDs are grouped automatically. |
+| `--slow-ms MS` | 10000 | Slow endpoint: tail wait (TTFB) of non-5xx responses above this (p95; max when fewer than 20). |
+| `--duration-exceeded-ms MS` | 30000 | Flag individual requests longer than this. |
+| `--blocking-ms MS` | 5000 | Flag requests queued in the browser longer than this. |
+| `--gap-ms MS` | 1000 | Report idle periods (nothing in flight) longer than this. |
+| `--large-payload-bytes N` | 1048576 | Flag responses whose decoded body exceeds this. |
+| `--large-request-body-bytes N` | 102400 | List request bodies larger than this. |
+| `--redirect-chain-min-hops N` | 3 | Report redirect chains of at least this many hops (loops are always reported). |
+| `--timeout-cluster-min N` | 3 | Minimum failed requests with similar durations to form a timeout cluster. |
+| `--timeout-tolerance-pct P` | 2 | Maximum width of a timeout cluster, as a percentage of its shortest duration. |
+| `--config-facts FILE` | – | `config_facts.json` from `sas-casefile config`, to name timeout settings with the same length as a cluster. |
+| `-v, --verbose` | off | Show progress messages on stderr. |
+
+Quote rules that contain `*` so the shell does not expand them.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Analysis completed, whatever the report found. |
+| 1 | Internal error (a bug in HAR Analyze); the message says so. |
+| 2 | Invalid command-line arguments. |
+| 3 | The input could not be read, is not valid JSON, or is not a usable HAR. |
+| 4 | A report or export could not be written. |
+| 130 | Interrupted (Ctrl+C). |
+
+## Reading the figures
+
+| Term | Meaning |
+| --- | --- |
+| Queued | Time in the browser before the request could be sent (`blocked`). |
+| DNS, TCP connect, TLS | Name lookup, TCP connection setup, and TLS handshake. TLS is reported separately and is not counted twice. |
+| Wait (TTFB) | Time to the first response byte. It covers the network round trip, every proxy and the application; it is not server time alone. |
+| Receive | Time receiving the body, including a server that streams as it produces. |
+| Tail | p95 when there are at least 20 samples, otherwise the maximum. p99 is shown from 100 samples. |
+| Failed | A network error, or a 4xx/5xx response that no `--expect` rule matches. |
+| Cancelled, blocked or not sent | Requests the browser itself cancelled or never sent (navigation, CSP, an extension). Informational, never failures. |
+| Served locally | Answered by the browser cache or a service worker; excluded from latency figures and transfer totals. |
+| Total duration | Sum of request durations. Concurrent requests overlap, so it can exceed the capture duration. |
+
+Durations are shown in one style: `<1 ms`, `250 ms`, `1.51 s`, `1 min 0.4 s`. Sizes use
+1024-based units: `512 B`, `1.5 KiB`, `5.0 MiB`. A `-` means the capture did not record
+the value; nothing is ever shown as `0` when it was not measured as zero. In the JSON
+report, statistics with no samples are `null`.
+
+Network error categories: `connection_refused`, `connection_reset`, `empty_response`,
+`truncated_response`, `timed_out`, `dns`, `tls`, `cors_rejected`,
+`blocked_by_response_policy`, `proxy_tunnel`, `client_network_changed`,
+`too_many_redirects`, `generic_failure`, `no_response` (status 0 with no reason
+recorded) and `other`.
 
 ## Before you share a HAR file
 
@@ -102,9 +296,10 @@ incident, with the browser-clock window to search in server logs and which logs 
 > data and whole response bodies.** Treat it like a credential. Do not attach an
 > unsanitised HAR to a ticket, chat or email.
 
-HAR Analyze's own reports hide query-string values and URL fragments, keep cookies and
+HAR Analyze's reports hide query-string values and URL fragments, keep cookies and
 session IDs out of the report, and copy only product names and versions, a proxy's
-reason phrase, and Java class and frame names out of error pages. The **HAR file itself** is the risk.
+reason phrase, and Java class and frame names out of error pages. They still name your hosts,
+paths and server addresses. The **HAR file itself** is the larger risk.
 
 Chrome DevTools offers two exports, *Export HAR (sanitized)* and *Export HAR (with
 sensitive data)*; prefer the sanitised one. To strip a HAR yourself, this
@@ -136,106 +331,32 @@ Other headers your application uses for credentials must be added to the list. W
 sanitised file can no longer show: session-cookie and backend-route evidence (needs
 `Cookie`/`Set-Cookie`), and which tier wrote an error page (needs the response body).
 
-## Desktop window
+## Supported captures
 
-The optional desktop window shows a capture instead of printing it. Captures are analysed on
-your computer and never leave it.
+HAR 1.2, and files that declare HAR 1.1 (the fields used are the same), from these browsers or from
+Playwright and mitmproxy:
 
-```bash
-uv tool install ".[gui]"          # from the clone made under Install
-har-analyze-gui capture.har
-```
-
-On Windows, `har-analyze-gui.exe` from the
-[releases page](https://github.com/axpmonkey/har-analyze/releases) is the same window and needs no
-installation or Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare
-the file with the published `.sha256`, then choose **More info** and **Run anyway**.
-
-Without a file name it opens empty; use **Open** or drop a HAR file on it.
-
-A line above the tabs always shows the most serious finding level, the number of requests, the
-longest one, the bytes transferred and the tool that made the capture.
-
-| Tab | What it shows |
+| Browser | Minimum version |
 | --- | --- |
-| Summary | The findings, the headline figures, failures grouped by endpoint, and every host. Double-click a row to see its requests. |
-| Waterfall | Every request on a shared time axis, split into the phases listed under [Reading the report](#reading-the-report). Sort, search, filter and zoom; click a request for its details. |
-| Graphs | Response times and request counts over time, where each host's time goes, and the slowest endpoints. Click a point or bar to see its requests. |
-| Full report | The same report as the command line, which can be exported as HTML, Markdown or JSON. |
+| Chrome | 158 |
+| Microsoft Edge | 158 |
+| Firefox | 141 |
+| Safari (WebKit) | 26 |
 
-The window uses the default thresholds; to change them, use the command line options below.
-Failed requests are red. Hatching marks time the capture records but does not split into phases.
-Query strings are hidden, here and in exports, until **Show query strings** is switched on. The window follows the system's light or dark
-appearance.
+Each tool records some things differently. HAR Analyze corrects for the differences below; what
+cannot be corrected is under [Limits](#limits).
 
-## Options
-
-```text
-har-analyze --version
-har-analyze analyze [OPTIONS] HAR_FILE
-```
-
-| Option | Default | What it does |
-| --- | --- | --- |
-| `-o, --output FILE` | terminal | Write the report as Markdown to FILE. With `--brief`, writes the brief. |
-| `--brief` | off | Compact Markdown summary, at most 5 KiB; leaves out front-end advice. |
-| `--json FILE` | – | Also write the full report as JSON (schema version 1). URLs are redacted as in the report. |
-| `--export-events FILE` | – | Also write one JSON event per request (JSON Lines), with UTC timestamps, path templates and no query strings. |
-| `-t, --timezone ZONE` | as recorded | Show timestamps in `UTC`, `local` or an IANA zone such as `America/New_York`. |
-| `--local-time` | off | Same as `--timezone local`. Cannot be combined with `--timezone`. |
-| `--show-query` | off | Show query strings and fragments unredacted in the report and JSON (events still omit them). |
-| `--expect STATUS:PATH_GLOB` | see below | Treat a response as normal, e.g. `--expect "401:/api/session"`; repeatable. `STATUS` is a code or a class like `3xx`. |
-| `--no-default-expect` | off | Drop the built-in rules `401:/SASLogon/*`, `3xx:/SASLogon/*`, `404:*/favicon.ico`. |
-| `--path-rule REGEX=NAME` | – | Group path segments that fully match REGEX as `{NAME}`; repeatable. UUIDs, numbers and long hex IDs are grouped automatically. |
-| `--slow-ms MS` | 10000 | Slow endpoint: tail wait (TTFB) of non-5xx responses above this (p95; max when fewer than 20). |
-| `--duration-exceeded-ms MS` | 30000 | Flag individual requests longer than this. |
-| `--blocking-ms MS` | 5000 | Flag requests queued in the browser longer than this. |
-| `--gap-ms MS` | 1000 | Report idle periods (nothing in flight) longer than this. |
-| `--large-payload-bytes N` | 1048576 | Flag responses whose decoded body exceeds this. |
-| `--large-request-body-bytes N` | 102400 | List request bodies larger than this. |
-| `--redirect-chain-min-hops N` | 3 | Report redirect chains of at least this many hops (loops are always reported). |
-| `--timeout-cluster-min N` | 3 | Minimum failed requests with similar durations to form a timeout cluster. |
-| `--timeout-tolerance-pct P` | 2 | Maximum width of a timeout cluster, as a percentage of its shortest duration. |
-| `--config-facts FILE` | – | `config_facts.json` from `sas-casefile config`, to name timeout settings with the same length as a cluster. |
-| `-v, --verbose` | off | Show progress messages on stderr. |
-
-Quote rules that contain `*` so the shell does not expand them.
-
-## Reading the report
-
-| Term | Meaning |
+| Producer behaviour | How HAR Analyze handles it |
 | --- | --- |
-| Queued | Time in the browser before the request could be sent (`blocked`). |
-| DNS, TCP connect, TLS | Name lookup, TCP connection setup, and TLS handshake. TLS is reported separately and is not counted twice. |
-| Wait (TTFB) | Time to the first response byte. It covers the network round trip, every proxy and the application; it is not server time alone. |
-| Receive | Time receiving the body, including a server that streams as it produces. |
-| Tail | p95 when there are at least 20 samples, otherwise the maximum. p99 is shown from 100 samples. |
-| Failed | A network error, or a 4xx/5xx response that no `--expect` rule matches. |
-| Cancelled, blocked or not sent | Requests the browser itself cancelled or never sent (navigation, CSP, an extension). Informational, never failures. |
-| Served locally | Answered by the browser cache or a service worker; excluded from latency figures and transfer totals. |
-| Total duration | Sum of request durations. Concurrent requests overlap, so it can exceed the capture duration. |
-
-Durations are shown in one style: `<1 ms`, `250 ms`, `1.51 s`, `1 min 0.4 s`. Sizes use
-1024-based units: `512 B`, `1.5 KiB`, `5.0 MiB`. A `-` means the capture did not record
-the value; nothing is ever shown as `0` when it was not measured as zero. In the JSON
-report, statistics with no samples are `null`.
-
-Network error categories: `connection_refused`, `connection_reset`, `empty_response`,
-`truncated_response`, `timed_out`, `dns`, `tls`, `cors_rejected`,
-`blocked_by_response_policy`, `proxy_tunnel`, `client_network_changed`,
-`too_many_redirects`, `generic_failure`, `no_response` (status 0 with no reason
-recorded) and `other`.
-
-## Exit codes
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Analysis completed, whatever the report found. |
-| 1 | Internal error (a bug in HAR Analyze); the message says so. |
-| 2 | Invalid command-line arguments. |
-| 3 | The input could not be read, is not valid JSON, or is not a usable HAR. |
-| 4 | A report or export could not be written. |
-| 130 | Interrupted (Ctrl+C). |
+| Playwright records a failed request with status `-1` and `_failureText` | read as "no response" with that error |
+| Chrome writes a negative `bodySize` when nothing was transferred | read as "not recorded" |
+| Chrome records uploads with `bodySize: 0` and no `postData` | size taken from the request's `Content-Length` |
+| Chrome puts the server port in `connection` | the socket ID in `_connectionId` is used instead |
+| Playwright writes a made-up `ssl` time on plain HTTP and counts TLS twice in `time` on HTTPS | `ssl` ignored on HTTP, total recomputed (shown as a corrected duration) |
+| mitmproxy records `connect` without TLS | TLS added back, so `connect` includes TLS as HAR 1.2 specifies |
+| mitmproxy writes the compressed size in `content.size` | decoded size is `bodySize + content.compression` |
+| Producers name the protocol `h2`, `http/2.0`, `HTTP/2.0`, `h3` … | shown as `HTTP/1.1`, `HTTP/2` or `HTTP/3` |
+| Error texts differ: `net::ERR_*` (Chromium), `NS_*` (Firefox), English sentences (WebKit, mitmproxy) | mapped to one set of categories |
 
 ## Limits
 

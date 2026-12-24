@@ -2,8 +2,9 @@
 
 HAR Analyze reads an HTTP Archive (HAR) file exported from a browser or proxy and reports
 the failed requests, slow endpoints and network timing in it, with the time windows and
-request details you need to find the same requests in server logs. It runs locally and
-never contacts the servers in the capture.
+request details you need to find the same requests in server logs. Use it as a command, or as a
+[desktop window](#desktop-window) with a summary, a waterfall of every request, and graphs. It
+runs locally and never contacts the servers in the capture.
 
 ## What it reads
 
@@ -36,7 +37,11 @@ normalises what it can (below) and lists the rest under [Limits](#limits).
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/). uv provides
+**Windows, without installing anything:** download `har-analyze-gui.exe` from the
+[releases page](https://github.com/axpmonkey/har-analyze/releases) and run it. This is the
+[desktop window](#desktop-window) only; for the command line, install as below.
+
+**Command line, on any system:** you need [uv](https://docs.astral.sh/uv/getting-started/installation/). uv provides
 Python 3.14 or 3.15 if it is not already installed.
 
 ```bash
@@ -47,8 +52,8 @@ har-analyze --version
 ```
 
 `uv tool install` puts `har-analyze` on your PATH. To run it from the clone without
-installing, use `uv run har-analyze …` instead. Installing needs internet access;
-analysing a file does not.
+installing, use `uv run har-analyze …` instead. To get the desktop window as well, install with
+`uv tool install ".[gui]"`. Installing needs internet access; analysing a file does not.
 
 ## Quick start
 
@@ -142,11 +147,14 @@ har-analyze-gui capture.har
 ```
 
 On Windows, `har-analyze-gui.exe` from the
-[releases page](https://github.com/axpmonkey/har-analyze/releases) is the same window without
-installing Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare
+[releases page](https://github.com/axpmonkey/har-analyze/releases) is the same window and needs no
+installation or Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare
 the file with the published `.sha256`, then choose **More info** and **Run anyway**.
 
 Without a file name it opens empty; use **Open** or drop a HAR file on it.
+
+A line above the tabs always shows the most serious finding level, the number of requests, the
+longest one, the bytes transferred and the tool that made the capture.
 
 | Tab | What it shows |
 | --- | --- |
@@ -157,7 +165,8 @@ Without a file name it opens empty; use **Open** or drop a HAR file on it.
 
 The window uses the default thresholds; to change them, use the command line options below.
 Failed requests are red. Hatching marks time the capture records but does not split into phases.
-Query strings are hidden, here and in exports, until **Show query strings** is ticked.
+Query strings are hidden, here and in exports, until **Show query strings** is switched on. The window follows the system's light or dark
+appearance.
 
 ## Options
 

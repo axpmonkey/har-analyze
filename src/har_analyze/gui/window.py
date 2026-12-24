@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 from PySide6.QtWidgets import (
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..cli import (
+    AnalyzerSettings,
     EndpointStats,
     HarAnalysisReport,
     HarAnalyzer,
@@ -54,6 +56,7 @@ from .widgets import plain_label, text_browser
 APP_NAME = "HAR Analyze"
 WELCOME_TEXT = "Open a HAR file, or drop one here."
 LOG_SCALE_SETTING = "graphs/log_scale"
+SLOW_SECONDS_SETTING = "analysis/slow_seconds"
 EXPORT_FORMATS = {
     ".html": "HTML report (*.html)",
     ".md": "Markdown report (*.md)",
@@ -65,9 +68,14 @@ EXPORT_FORMATS = {
 class LoadedCapture:
     """What the worker hands back to the window."""
 
-    file_name: str
+    path: Path
     report: HarAnalysisReport
     rows: list[RequestRow]
+
+    @property
+    def file_name(self) -> str:
+        """The capture's name without its folder."""
+        return self.path.name
 
 
 class AnalysisSignals(QObject):
@@ -80,21 +88,19 @@ class AnalysisSignals(QObject):
 class AnalysisTask(QRunnable):
     """Read and analyze a capture off the window's thread."""
 
-    def __init__(self, request: int, path: Path) -> None:
+    def __init__(self, request: int, path: Path, settings: AnalyzerSettings) -> None:
         """Prepare to read ``path``; ``request`` comes back with the result."""
         super().__init__()
         self.setAutoDelete(False)  # the window holds it until its result has been delivered
         self.signals = AnalysisSignals()
-        self._request, self._path = request, path
+        self._request, self._path, self._settings = request, path, settings
 
     @override
     def run(self) -> None:
         try:
             har = load_har_file(self._path)
-            analyzer = HarAnalyzer()
-            loaded = LoadedCapture(
-                self._path.name, analyzer.analyze(har), build_rows(har, analyzer)
-            )
+            analyzer = HarAnalyzer(self._settings)
+            loaded = LoadedCapture(self._path, analyzer.analyze(har), build_rows(har, analyzer))
         except (ValueError, OSError) as exc:
             self.signals.failed.emit(self._request, str(exc))
         except Exception as exc:  # a worker must report every failure or the window waits on
@@ -131,6 +137,7 @@ class MainWindow(QMainWindow):
         self.report_text = text_browser()
         self.tabs = QTabWidget()
         self.show_query = Switch("Show query strings")
+        self.slow_seconds = QDoubleSpinBox()
         self.export_action = QAction("Export report…", self)
         self._pages = QStackedWidget()
         self._request = 0
@@ -170,6 +177,20 @@ class MainWindow(QMainWindow):
         )
         self.show_query.toggled.connect(self._show_query_toggled)
         toolbar.addWidget(self.show_query)
+        toolbar.addSeparator()
+        toolbar.addWidget(plain_label("Slow means over"))
+        self.slow_seconds.setRange(0.1, 600)
+        self.slow_seconds.setDecimals(1)
+        self.slow_seconds.setSuffix(" s")
+        self.slow_seconds.setKeyboardTracking(False)
+        self.slow_seconds.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.slow_seconds.setToolTip(
+            "An endpoint is slow when its wait for the first byte is longer than this. "
+            "Press Enter to analyze the capture again."
+        )
+        self.slow_seconds.setValue(self._saved_slow_seconds())
+        self.slow_seconds.valueChanged.connect(self._slow_seconds_changed)
+        toolbar.addWidget(self.slow_seconds)
 
     def _build_body(self) -> None:
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -240,7 +261,8 @@ class MainWindow(QMainWindow):
     def open_capture(self, path: Path) -> None:
         """Analyze ``path`` in the background and show it when done."""
         self._request += 1
-        task = AnalysisTask(self._request, path)
+        settings = AnalyzerSettings(slow_endpoint_ms=self.slow_seconds.value() * 1000)
+        task = AnalysisTask(self._request, path, settings)
         task.signals.finished.connect(self._show_capture)
         task.signals.failed.connect(self._show_failure)
         self._tasks[self._request] = task
@@ -254,6 +276,7 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return  # another capture was opened in the meantime
+        is_same_capture = self.loaded is not None and self.loaded.path == loaded.path
         self.loaded = loaded
         self.setWindowTitle(f"{loaded.file_name} - {APP_NAME}")
         self.waterfall_page.show_rows(loaded.rows)
@@ -264,7 +287,8 @@ class MainWindow(QMainWindow):
         self.status.setProperty("status", status)
         self.status.style().polish(self.status)  # style sheet rules depend on the property
         self.headline.setText(describe_capture(loaded.report))
-        self._show_tab(self.summary_page)
+        if not is_same_capture:
+            self._show_tab(self.summary_page)
         self._pages.setCurrentIndex(1)
         self.export_action.setEnabled(True)
         self.analysis_shown.emit()
@@ -363,6 +387,19 @@ class MainWindow(QMainWindow):
         write_text_atomic(path, text)
 
     # ---------------------------------------------------------------- appearance
+
+    def _saved_slow_seconds(self) -> float:
+        default = AnalyzerSettings().slow_endpoint_ms / 1000
+        try:
+            return float(str(self.settings.value(SLOW_SECONDS_SETTING, default)))
+        except ValueError:
+            return default
+
+    @Slot(float)
+    def _slow_seconds_changed(self, seconds: float) -> None:
+        self.settings.setValue(SLOW_SECONDS_SETTING, seconds)
+        if self.loaded:
+            self.open_capture(self.loaded.path)
 
     @Slot()
     def _show_query_toggled(self) -> None:

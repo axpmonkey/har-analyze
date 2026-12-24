@@ -35,7 +35,7 @@ QToolButton, QPushButton {{ background: {theme.surface}; border: 1px solid {them
   border-radius: {CONTROL_RADIUS}px; padding: 6px 14px; }}
 QToolButton:hover, QPushButton:hover, QComboBox:hover {{ background: {theme.hover}; }}
 QToolButton:pressed, QPushButton:pressed {{ background: {theme.border}; }}
-QToolButton:focus, QPushButton:focus, QComboBox:focus, QLineEdit:focus {{
+QToolButton:focus, QPushButton:focus, QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus {{
   border-color: {accent}; }}
 QToolButton:disabled, QPushButton:disabled, QComboBox:disabled {{ color: {theme.muted_text};
   background: transparent; }}
@@ -43,7 +43,8 @@ QToolButton:disabled, QPushButton:disabled, QComboBox:disabled {{ color: {theme.
 #primary:hover, #primary:pressed {{ background: {theme.accent_strong};
   border-color: {theme.accent_strong}; }}
 
-QComboBox, QLineEdit {{ background: {theme.surface}; border: 1px solid {theme.border};
+QComboBox, QLineEdit, QDoubleSpinBox {{ background: {theme.surface};
+  border: 1px solid {theme.border};
   border-radius: {CONTROL_RADIUS}px; padding: 5px 12px; min-height: 18px;
   selection-background-color: {accent}; selection-color: #ffffff; }}
 QComboBox {{ padding-right: 30px; }}

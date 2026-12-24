@@ -6,7 +6,7 @@ Analyze HAR files with deterministic performance insights.
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import base64
 import binascii
@@ -16,7 +16,7 @@ import logging
 import math
 import re
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -1239,6 +1239,29 @@ def correlation_headers(entry: HarEntry) -> dict[str, str]:
     )
 
 
+# Second-level labels under which countries register names (example.co.uk, example.com.au).
+_SHARED_SECOND_LEVEL_LABELS = frozenset(
+    {"ac", "co", "com", "edu", "go", "gob", "gov", "gouv", "mil", "ne", "net", "or", "org"}
+)
+
+
+def site_of(url: str) -> str:
+    """The registered name a URL's host is under (``api.example.co.uk`` -> ``example.co.uk``).
+
+    Empty for IP addresses and single-label names: those are internal, never "another site".
+    """
+    host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    labels = host.split(".")
+    if len(labels) == 1 or ":" in host or labels[-1].isdigit():
+        return ""
+    under_shared = (
+        len(labels) > 2  # noqa: PLR2004 - a name below the two-label public suffix
+        and len(labels[-1]) == 2  # noqa: PLR2004 - country codes have two letters
+        and labels[-2] in _SHARED_SECOND_LEVEL_LABELS
+    )
+    return ".".join(labels[-3 if under_shared else -2 :])
+
+
 def entry_end_time(entry: HarEntry) -> datetime:
     """Return when the request finished (start + total time)."""
     return entry.started_date_time + timedelta(milliseconds=max(entry.time, 0.0))
@@ -2045,8 +2068,22 @@ class CacheAnalysis(BaseModel):
     served_without_download_ratio: float  # (cache hits + 304s) / cacheable GETs
 
 
+class RetryChain(BaseModel):
+    """The same request sent again after it failed, until it worked or was given up."""
+
+    method: str
+    domain: str
+    endpoint: str
+    entry_indexes: list[int]
+    outcomes: list[str]  # HTTP status or network error category of each attempt
+    start_time: datetime
+    elapsed_ms: float  # first attempt's start to the last attempt's end
+    is_recovered: bool
+    suspected_timeout_ms: float | None = None  # failed attempts all stopped at this length
+
+
 class ErrorBurst(BaseModel):
-    """A run of errors, each failing within the window of the previous one.
+    """A run of network errors and 5xx, each failing within the window of the previous one.
 
     Times are when the requests failed (start + duration), not when they started.
     """
@@ -2306,6 +2343,9 @@ class HarAnalysisReport(BaseModel):
     compression_analysis: CompressionAnalysis | None = None
     cache_analysis: CacheAnalysis | None = None
     error_bursts: list[ErrorBurst] = Field(default_factory=list)
+    retry_chains: list[RetryChain] = Field(default_factory=list)
+    # Hosts outside the page's site that never answered, when several sites did that at once.
+    unreached_external_hosts: list[str] = Field(default_factory=list)
     request_rate_stats: RequestRateStats | None = None
     key_findings: list[KeyFinding] = Field(default_factory=list)
     settings: AnalyzerSettings = Field(default_factory=AnalyzerSettings)
@@ -2563,10 +2603,13 @@ class HarAnalyzer:
         capture_end = max((entry_end_time(e) for e in entries), default=None)
 
         endpoints = self._aggregate_by_endpoint(entries)
-        issues = self._detect_issues(entries, endpoints, capture_end)
+        unreached_hosts = self._unreached_external_hosts(entries)
+        issues = self._detect_issues(entries, endpoints, capture_end, unreached_hosts)
         creators = [c for c in (har.log.creator, har.log.browser) if c and c.name]
         time_gaps, idle_gap_unknown_count = self._compute_time_gaps(entries)
-        timeout_clusters = self._detect_timeout_clusters(entries)
+        timeout_clusters = self._detect_timeout_clusters(
+            [e for e in entries if urlparse(e.request.url).netloc not in unreached_hosts]
+        )
         timeline, timeline_bucket_seconds = self._timeline(entries, capture_start, capture_end)
         header_sizes = [size for e in entries if (size := request_header_size(e)) is not None]
         largest_headers = max(header_sizes, key=lambda size: size.total_bytes, default=None)
@@ -2587,7 +2630,7 @@ class HarAnalyzer:
             status_codes=dict(status_codes),
             endpoints=endpoints,
             issues=issues,
-            domains=self._analyze_by_domain(entries, issues),
+            domains=self._analyze_by_domain(entries, issues, unreached_hosts),
             service_failures=self._compute_service_failures(entries),
             referer_hostnames=self._compute_referer_hostnames(entries),
             server_ips_by_domain=self._compute_server_ips_by_domain(entries),
@@ -2602,7 +2645,9 @@ class HarAnalyzer:
             phase_breakdown=self._compute_phase_breakdown(phase_stats),
             compression_analysis=self._analyze_compression(entries),
             cache_analysis=self._analyze_caching(entries),
-            error_bursts=self._detect_error_bursts(issues),
+            error_bursts=self._detect_error_bursts(issues, unreached_hosts),
+            retry_chains=self._retry_chains(entries),
+            unreached_external_hosts=sorted(unreached_hosts),
             request_rate_stats=self._compute_request_rate(entries, capture_start, capture_end),
             settings=self.settings,
             timeout_clusters=timeout_clusters,
@@ -2676,7 +2721,7 @@ class HarAnalyzer:
             stall_events=self._stall_events(measured),
             timeline=timeline,
             timeline_bucket_seconds=timeline_bucket_seconds,
-            incidents=self._incidents(entries, timeout_clusters),
+            incidents=self._incidents(entries, timeout_clusters, unreached_hosts),
             log_correlation=self._log_correlation(entries),
             pages=self._page_summaries(har.log.pages, entries),
             max_request_header_bytes=largest_headers.total_bytes if largest_headers else 0,
@@ -2691,6 +2736,111 @@ class HarAnalyzer:
         )
         report.key_findings = self._generate_key_findings(report)
         return report
+
+    UNREACHED_MIN_SITES = 2
+    UNREACHED_HOSTS_LISTED = 20
+
+    def _unreached_external_hosts(self, entries: list[HarEntry]) -> frozenset[str]:
+        """Hosts outside the page's site that never answered: usually blocked ads or trackers.
+
+        An application can depend on another site, so this needs all of: a page to compare
+        with, several unrelated sites failing this way, and no host that answered before
+        losing its connection (which would mean the network itself was failing).
+        """
+        page_sites = {  # a sign-in can pass through more than one
+            site_of(e.request.url)
+            for e in entries
+            if e.response.status > 0
+            and (e.resource_type == "document" or "html" in response_content_type(e))
+        } - {""}
+        if not page_sites:
+            return frozenset()
+        answered = {urlparse(e.request.url).netloc for e in entries if e.response.status > 0}
+        unreached: dict[str, str] = {}
+        for entry in entries:
+            category = classify_network_error(entry)
+            if category is None or category in INFORMATIONAL_ERROR_CATEGORIES:
+                continue
+            host = urlparse(entry.request.url).netloc
+            if host in answered:
+                if category in self.WELL_KNOWN_NETWORK_ERRORS:
+                    return frozenset()
+                continue
+            site = site_of(entry.request.url)
+            if site and site not in page_sites:
+                unreached[host] = site
+        if len(set(unreached.values())) < self.UNREACHED_MIN_SITES:
+            return frozenset()
+        return frozenset(unreached)
+
+    RETRY_MAX_PAUSE_MS = 10_000
+    RETRY_TIMEOUT_MIN_MS = 1_000
+    RETRYABLE_STATUSES = frozenset({408, 425, 429})
+    TIMEOUT_STATUSES = frozenset({408, 504})
+
+    def _is_retryable(self, entry: HarEntry) -> bool:
+        outcome = self.outcome(entry)
+        return outcome in (RequestOutcome.SERVER_ERROR, RequestOutcome.NETWORK_ERROR) or (
+            outcome == RequestOutcome.CLIENT_ERROR
+            and entry.response.status in self.RETRYABLE_STATUSES
+        )
+
+    def _retry_chains(self, entries: list[HarEntry]) -> list[RetryChain]:
+        """Find the same method and URL sent again soon after it failed."""
+        by_request: dict[tuple[str, str], list[HarEntry]] = defaultdict(list)
+        for entry in entries:
+            by_request[(entry.request.method.upper(), entry.request.url)].append(entry)
+        pause = timedelta(milliseconds=self.RETRY_MAX_PAUSE_MS)
+        chains: list[RetryChain] = []
+        for requests in by_request.values():
+            attempts: list[HarEntry] = []
+            for entry in sorted(requests, key=lambda e: (e.started_date_time, e.entry_index)):
+                follows = (
+                    attempts
+                    and self._is_retryable(attempts[-1])
+                    and timedelta(0)
+                    <= entry.started_date_time - entry_end_time(attempts[-1])
+                    <= pause
+                )
+                if not follows:
+                    chains.extend(self._retry_chain(attempts))
+                    attempts = []
+                attempts.append(entry)
+            chains.extend(self._retry_chain(attempts))
+        return sorted(chains, key=lambda c: (-c.elapsed_ms, c.entry_indexes))
+
+    def _retry_chain(self, attempts: list[HarEntry]) -> list[RetryChain]:
+        """Describe one chain; empty when nothing was sent again."""
+        if len(attempts) < 2:  # noqa: PLR2004 - a first attempt and a retry
+            return []
+        first, last = attempts[0], attempts[-1]
+        failed = [a for a in attempts if self._is_retryable(a)]
+        durations = [self._cluster_duration_ms(a) for a in failed]
+        tolerance = 1 + self.settings.timeout_cluster_tolerance_pct / 100
+        stopped_by_timer = (
+            len(failed) > 1
+            and all(
+                a.response.status in self.TIMEOUT_STATUSES
+                or classify_network_error(a) == "timed_out"
+                for a in failed
+            )
+            and min(durations) >= self.RETRY_TIMEOUT_MIN_MS
+            and max(durations) <= min(durations) * tolerance
+        )
+        return [
+            RetryChain(
+                method=first.request.method.upper(),
+                domain=urlparse(first.request.url).netloc,
+                endpoint=self.path_template(first.request.url),
+                entry_indexes=[a.entry_index for a in attempts],
+                outcomes=[classify_network_error(a) or str(a.response.status) for a in attempts],
+                start_time=first.started_date_time,
+                elapsed_ms=(entry_end_time(last) - first.started_date_time).total_seconds() * 1000,
+                is_recovered=self.outcome(last)
+                in (RequestOutcome.SUCCESS, RequestOutcome.EXPECTED),
+                suspected_timeout_ms=min(durations) if stopped_by_timer else None,
+            )
+        ]
 
     def _page_summaries(self, pages: list[HarPage], entries: list[HarEntry]) -> list[PageSummary]:
         """Each page's milestones plus the requests that belong to it (by ``pageref``)."""
@@ -2836,7 +2986,10 @@ class HarAnalyzer:
         return breakdown
 
     def _analyze_by_domain(
-        self, entries: list[HarEntry], issues: list[DetectedIssue]
+        self,
+        entries: list[HarEntry],
+        issues: list[DetectedIssue],
+        unreached_hosts: frozenset[str],
     ) -> list[DomainAnalysis]:
         """Analyze metrics grouped by domain.
 
@@ -2871,6 +3024,7 @@ class HarAnalyzer:
             if (
                 confirmed_problems / total * 100 >= self.DOMAIN_ERROR_RATE_CRITICAL_PCT
                 and confirmed_problems >= self.DOMAIN_CRITICAL_MIN_PROBLEMS
+                and domain not in unreached_hosts
             ):
                 health = DomainHealth.CRITICAL
             elif (
@@ -3069,10 +3223,11 @@ class HarAnalyzer:
         entries: list[HarEntry],
         endpoints: list[EndpointStats],
         capture_end: datetime | None,
+        unreached_hosts: frozenset[str],
     ) -> list[DetectedIssue]:
         """Run deterministic issue detection based on HAR contents."""
         issues: list[DetectedIssue] = []
-        issues.extend(self._detect_network_errors(entries, capture_end))
+        issues.extend(self._detect_network_errors(entries, capture_end, unreached_hosts))
         issues.extend(self._detect_duration_exceeded(entries))
         issues.extend(self._detect_http_errors(entries))
         issues.extend(self._detect_large_payloads(entries))
@@ -3088,7 +3243,10 @@ class HarAnalyzer:
     IN_FLIGHT_AT_CAPTURE_END_MS = 1_000
 
     def _detect_network_errors(
-        self, entries: list[HarEntry], capture_end: datetime | None
+        self,
+        entries: list[HarEntry],
+        capture_end: datetime | None,
+        unreached_hosts: frozenset[str],
     ) -> list[DetectedIssue]:
         """Classify network-level failures; aborted/cancelled requests are informational.
 
@@ -3133,6 +3291,10 @@ class HarAnalyzer:
                 issue_type = IssueType.NETWORK_ERROR
                 severity = IssueSeverity.MEDIUM
                 message = "No HTTP response recorded (status 0; cause unknown)"
+            elif urlparse(entry.request.url).netloc in unreached_hosts:
+                issue_type = IssueType.NETWORK_ERROR
+                severity = IssueSeverity.MEDIUM
+                message = f"Network error [{category}] outside the page's site: {raw_error}"
             else:
                 issue_type = IssueType.NETWORK_ERROR
                 host_failures = well_known_by_host[urlparse(entry.request.url).netloc]
@@ -4448,7 +4610,12 @@ class HarAnalyzer:
     INCIDENT_SAMPLE_LIMIT = 5
     INCIDENT_CORRELATION_LIMIT = 3
 
-    def _incidents(self, entries: list[HarEntry], clusters: list[TimeoutCluster]) -> list[Incident]:
+    def _incidents(
+        self,
+        entries: list[HarEntry],
+        clusters: list[TimeoutCluster],
+        unreached_hosts: frozenset[str],
+    ) -> list[Incident]:
         """One incident per (host, method, endpoint template, status or error category).
 
         Every failed request (network error, unexpected 4xx/5xx) is in exactly one
@@ -4492,6 +4659,7 @@ class HarAnalyzer:
                     endpoint_requests=requests,
                     clusters=clusters,
                     is_outage=is_outage,
+                    is_unreached_external=domain in unreached_hosts,
                     success_count=success_count,
                 )
                 for signature, members in by_signature.items()
@@ -4602,6 +4770,7 @@ class HarAnalyzer:
         endpoint_requests: list[HarEntry],
         clusters: list[TimeoutCluster],
         is_outage: bool,
+        is_unreached_external: bool,
         success_count: int,
     ) -> Incident:
         members = sorted(members, key=lambda m: (entry_end_time(m), m.entry_index))
@@ -4648,7 +4817,7 @@ class HarAnalyzer:
         return Incident(
             severity=(
                 IssueSeverity.MEDIUM
-                if signature == "no_response"
+                if signature == "no_response" or is_unreached_external
                 else self._incident_severity(
                     outcome, status, is_outage=is_outage, headers_over_limit=bool(largest_headers)
                 )
@@ -5011,18 +5180,18 @@ class HarAnalyzer:
     ERROR_BURST_WINDOW_MS = 5_000  # 5 seconds
     ERROR_BURST_MIN_ERRORS = 3
 
-    def _detect_error_bursts(self, issues: list[DetectedIssue]) -> list[ErrorBurst]:
-        """Detect clusters of errors within short time windows."""
+    def _detect_error_bursts(
+        self, issues: list[DetectedIssue], unreached_hosts: frozenset[str]
+    ) -> list[ErrorBurst]:
+        """Detect network errors and 5xx that happened together.
+
+        A 4xx is an answer about one request, so it says nothing about a shared failure.
+        """
         error_issues = [
             i
             for i in issues
-            if i.issue_type
-            in (
-                IssueType.NETWORK_ERROR,
-                IssueType.SERVER_ERROR,
-                IssueType.CLIENT_ERROR,
-                IssueType.RATE_LIMITED,
-            )
+            if i.issue_type in (IssueType.NETWORK_ERROR, IssueType.SERVER_ERROR)
+            and i.domain not in unreached_hosts
         ]
         if len(error_issues) < self.ERROR_BURST_MIN_ERRORS:
             return []
@@ -5108,6 +5277,7 @@ class HarAnalyzer:
         "timeout_cluster",
         "server_errors",
         "network_errors",
+        "retries",
         "jvm_stall",
         "session",
         "header_size",
@@ -5118,6 +5288,7 @@ class HarAnalyzer:
         "rate_limiting",
         "error_burst",
         "always_rejected",
+        "unreached_external",
         "bottleneck",
         "browser_queueing",
         "connection_churn",
@@ -5163,7 +5334,11 @@ class HarAnalyzer:
             more = len(services) - self.FINDING_LIST_LIMIT
             return text + (f" (+{more} more)" if more > 0 else "")
 
-        services = [s for s in report.service_failures if not _is_static_path(s.path)]
+        services = [
+            s
+            for s in report.service_failures
+            if not _is_static_path(s.path) and s.domain not in report.unreached_external_hosts
+        ]
         findings: list[KeyFinding] = []
         outages = [s for s in services if s.is_outage]
         if outages:
@@ -5282,13 +5457,87 @@ class HarAnalyzer:
         ]
 
     def _network_error_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
-        if not report.network_errors_by_category:
+        unreached = set(report.unreached_external_hosts)
+        issues = [i for i in report.issues if i.issue_type == IssueType.NETWORK_ERROR]
+        own_issues = [i for i in issues if i.domain not in unreached]
+        return [
+            *self._own_network_error_findings(own_issues),
+            *self._unreached_external_findings(report, len(issues) - len(own_issues)),
+        ]
+
+    def _unreached_external_findings(
+        self, report: HarAnalysisReport, failure_count: int
+    ) -> list[KeyFinding]:
+        hosts = report.unreached_external_hosts
+        if not hosts:
             return []
-        missing = report.network_errors_by_category.get("no_response", 0)
-        total = sum(report.network_errors_by_category.values()) - missing
+        more = len(hosts) - self.UNREACHED_HOSTS_LISTED
+        listed = ", ".join(hosts[: self.UNREACHED_HOSTS_LISTED])
+        listed += f" (+{more} more; see Host Health)" if more > 0 else ""
+        return [
+            KeyFinding(
+                category="unreached_external",
+                severity=IssueSeverity.MEDIUM,
+                summary=(
+                    f"{failure_count} request(s) to {len(hosts)} host(s) outside the page's own "
+                    f"site never got an answer: {listed}"
+                ),
+                recommendation=(
+                    "Often ads or trackers stopped by an ad blocker, DNS filter or firewall. If "
+                    "the application needs one of these hosts, treat it as an outage"
+                ),
+            )
+        ]
+
+    def _retry_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
+        """Retries that worked or point at a timeout; the rest are plain incidents."""
+        findings: list[KeyFinding] = []
+        chains = [
+            c for c in report.retry_chains if c.is_recovered or c.suspected_timeout_ms is not None
+        ]
+        for chain in chains[: self.FINDING_LIST_LIMIT]:
+            attempts = len(chain.outcomes)
+            failed = attempts - chain.is_recovered
+            ending = (
+                f"then worked, {format_duration_ms(chain.elapsed_ms)} after the first attempt began"
+                if chain.is_recovered
+                else f"and did not work in {format_duration_ms(chain.elapsed_ms)}"
+            )
+            timer = chain.suspected_timeout_ms
+            findings.append(
+                KeyFinding(
+                    category="retries",
+                    severity=IssueSeverity.MEDIUM,
+                    summary=(
+                        f"{chain.method} {chain.domain}{chain.endpoint} was sent {attempts} times: "
+                        f"failed {failed} time(s) ({', '.join(chain.outcomes[:failed])}), {ending}"
+                    ),
+                    recommendation=(
+                        (
+                            "The failed attempts all stopped at about "
+                            f"{format_duration_ms(timer)}, "
+                            "which suggests a timeout of that length; compare it with the proxy "
+                            "and gateway settings. "
+                            if timer is not None
+                            else ""
+                        )
+                        + "Check whether the server handled an attempt that looked failed to the "
+                        f"browser. HAR entries {', '.join(map(str, chain.entry_indexes))}"
+                    ),
+                )
+            )
+        return findings
+
+    def _own_network_error_findings(self, issues: list[DetectedIssue]) -> list[KeyFinding]:
+        if not issues:
+            return []
+        counts = Counter(str(i.details["error_category"]) for i in issues)
+        by_category = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+        missing = by_category.get("no_response", 0)
+        total = len(issues) - missing
         by_type = ", ".join(
             f"{category} ({count})"
-            for category, count in report.network_errors_by_category.items()
+            for category, count in by_category.items()
             if category != "no_response"
         )
         summary = f"{total} network error(s): {by_type}" if total else ""
@@ -5298,12 +5547,12 @@ class HarAnalyzer:
             )
         severity_order = {sev: idx for idx, sev in enumerate(IssueSeverity)}
         severity = min(
-            (i.severity for i in report.issues if i.issue_type == IssueType.NETWORK_ERROR),
+            (i.severity for i in issues),
             key=lambda sev: severity_order[sev],
         )
         hints = "; ".join(
             f"{category}: {NETWORK_ERROR_HINTS[category]}"
-            for category in list(report.network_errors_by_category)[: self.FINDING_LIST_LIMIT]
+            for category in list(by_category)[: self.FINDING_LIST_LIMIT]
         )
         return [
             KeyFinding(
@@ -5592,6 +5841,11 @@ class HarAnalyzer:
             )
         return findings
 
+    # 800 ms is the upper end of a "good" time to first byte in Google's web.dev guidance.
+    STANDS_OUT_MIN_WAIT_MS = 800.0
+    STANDS_OUT_RATIO = 4.0
+    STANDS_OUT_MIN_SAMPLES = 10
+
     def _slowest_server_time_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
         candidates = [
             e
@@ -5604,30 +5858,43 @@ class HarAnalyzer:
             candidates, key=lambda e: (tail_value(e.served_wait_timings), e.url_pattern, e.method)
         )
         value = tail_value(slowest.served_wait_timings)
+        typical = known_ms(report.ttfb_timings.p50)
+        threshold = format_duration_ms(self.settings.slow_endpoint_ms)
         is_slow = value > self.settings.slow_endpoint_ms
+        stands_out = (
+            report.ttfb_timings.count >= self.STANDS_OUT_MIN_SAMPLES
+            and value > self.STANDS_OUT_MIN_WAIT_MS
+            and value >= typical * self.STANDS_OUT_RATIO
+        )
+        if is_slow:
+            severity = IssueSeverity.HIGH
+            advice = (
+                "TTFB covers network round trip, proxies and the application; compare "
+                "with TCP connect observations, then correlate proxy and "
+                "Tomcat access timings; inspect thread/dependency pools and JVM evidence "
+                "if server latency is confirmed"
+            )
+        elif stands_out:
+            severity = IssueSeverity.MEDIUM
+            advice = (
+                f"Much slower than the typical wait in this capture "
+                f"({format_duration_ms(typical)}), though below the {threshold} slow threshold; "
+                "look at what this endpoint does that the others do not"
+            )
+        else:
+            severity = IssueSeverity.LOW
+            advice = f"Below the {threshold} slow threshold"
         return [
             KeyFinding(
                 category="slowest_server_time",
-                severity=IssueSeverity.HIGH if is_slow else IssueSeverity.LOW,
+                severity=severity,
                 summary=(
                     "Slowest wait (TTFB) among non-5xx responses: "
                     f"{slowest.method} {urlparse(slowest.url_pattern).path} "
                     f"{tail_label(slowest.served_wait_timings)} {format_duration_ms(value)} "
                     f"(n={slowest.served_wait_timings.count})"
                 ),
-                recommendation=(
-                    "TTFB covers network round trip, proxies and the application; compare "
-                    "with TCP connect observations, then correlate proxy and "
-                    "Tomcat access timings; "
-                    ""
-                    "inspect thread/dependency pools and JVM evidence "
-                    "if server latency is confirmed"
-                    if is_slow
-                    else (
-                        "Below the "
-                        f"{format_duration_ms(self.settings.slow_endpoint_ms)} slow threshold"
-                    )
-                ),
+                recommendation=advice,
             )
         ]
 
@@ -5722,6 +5989,7 @@ class HarAnalyzer:
             *self._outage_findings(report),
             *self._timeout_cluster_findings(report),
             *self._server_error_findings(report),
+            *self._retry_findings(report),
             *self._network_error_findings(report),
             *self._stall_findings(report),
             *self._session_findings(report),
@@ -8148,7 +8416,7 @@ class OutputFormatter:
     # -------------------------------------------------------------------------
 
     ERROR_RUN_TITLE = (
-        f"Error Runs ({HarAnalyzer.ERROR_BURST_MIN_ERRORS}+ errors, each failing within "
+        f"Error Runs ({HarAnalyzer.ERROR_BURST_MIN_ERRORS}+ network errors or 5xx, each within "
         f"{format_duration_ms(HarAnalyzer.ERROR_BURST_WINDOW_MS)} of the previous)"
     )
 

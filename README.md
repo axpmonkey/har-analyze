@@ -127,8 +127,22 @@ Query-string values are hidden in the window and in exports because they often h
 query strings** reveals them, in exports too. The search box looks in query strings even while
 they are hidden.
 
-The window uses the default thresholds; to change them, use the [command line](#command-line). It
-follows the system's light or dark appearance.
+**Slow means over** sets the wait above which an endpoint counts as slow (10 s at first). Type a
+new value and press Enter to analyse the capture again; the window remembers it. The other
+thresholds are options of the [command line](#command-line). The window follows the system's light
+or dark appearance.
+
+### How findings are ranked
+
+- **Failures of the page's own site lead.** When several unrelated sites never answered, as
+  happens with blocked ads and trackers, they become one Medium finding that names the hosts. They
+  are still counted as failures. If the application needs one of them, treat it as an outage.
+- **Slow is judged twice.** An endpoint above the slow threshold is High. One that waits more than
+  800 ms and at least four times the capture's typical wait is Medium.
+- **Retries are joined up.** When a request failed and was sent again until it worked, or kept
+  stopping at the same length, one finding says how often and whether it points to a timeout.
+- **An error run needs a shared cause.** Only network errors and 5xx responses count; a missing
+  image does not.
 
 ## Finding the cause
 

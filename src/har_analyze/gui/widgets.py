@@ -16,7 +16,15 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QHelpEvent, QMouseEvent, QPainter, QPaintEvent, QPalette
+from PySide6.QtGui import (
+    QColor,
+    QHelpEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -32,7 +40,7 @@ from PySide6.QtWidgets import (
 
 type AnyIndex = QModelIndex | QPersistentModelIndex
 NO_PARENT = QModelIndex()
-ROW_PADDING = 8
+ROW_PADDING = 14
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +143,7 @@ def configure_table(view: QTableView) -> None:
     view.verticalHeader().hide()
     view.verticalHeader().setDefaultSectionSize(view.fontMetrics().height() + ROW_PADDING)
     header = view.horizontalHeader()
+    header.setHighlightSections(False)
     header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # as given until a click
     header.setSortIndicatorClearable(False)
@@ -164,6 +173,13 @@ def plain_label(text: str = "") -> QLabel:
     return label
 
 
+def hint_label(text: str = "") -> QLabel:
+    """Create a quiet remark."""
+    label = plain_label(text)
+    label.setObjectName("hint")
+    return label
+
+
 def heading_label(text: str) -> QLabel:
     """Create a bold title for a part of a tab."""
     label = plain_label(text)
@@ -181,15 +197,16 @@ class FigureTile(QFrame):
     def __init__(self, title: str) -> None:
         """Create an empty tile named ``title``."""
         super().__init__()
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("card")
         self.title = plain_label(title)
         self.value = plain_label("-")
-        self.remark = plain_label()
+        self.remark = hint_label()
         font = self.value.font()
         font.setPointSizeF(font.pointSizeF() * self.VALUE_SCALE)
         font.setBold(True)
         self.value.setFont(font)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(1)
         layout.addWidget(self.title)
         layout.addWidget(self.value)
@@ -283,6 +300,7 @@ class BarList(QWidget):
         if not self.bars:
             return
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         metrics = self.fontMetrics()
         # The advance is rounded to whole pixels; without slack the widest label is cut short
         widest = max(metrics.horizontalAdvance(bar.label) for bar in self.bars) + 4
@@ -302,6 +320,13 @@ class BarList(QWidget):
                 metrics.elidedText(bar.label, Qt.TextElideMode.ElideMiddle, label_width),
             )
             bar_top = top + (self.ROW_HEIGHT - self.BAR_HEIGHT) / 2
+            # One rounded outline cuts the whole bar, so segments still meet edge to edge
+            outline = QPainterPath()
+            length = bar.extent * scale
+            radius = min(length, self.BAR_HEIGHT) / 2
+            outline.addRoundedRect(QRectF(left, bar_top, length, self.BAR_HEIGHT), radius, radius)
+            painter.save()
+            painter.setClipPath(outline)
             if bar.track:
                 pale = QColor(bar.segments[0].color)
                 pale.setAlpha(self.TRACK_ALPHA)
@@ -311,6 +336,7 @@ class BarList(QWidget):
                 width = segment.value * scale
                 painter.fillRect(QRectF(x, bar_top, width, self.BAR_HEIGHT), QColor(segment.color))
                 x += width
+            painter.restore()
             painter.setPen(ink)
             painter.drawText(
                 QRectF(left + bar.extent * scale + self.GAP, top, text_width, self.ROW_HEIGHT),

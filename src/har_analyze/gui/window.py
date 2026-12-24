@@ -9,17 +9,21 @@ from typing import override
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import (
     QAction,
+    QColor,
     QDragEnterEvent,
     QDropEvent,
     QGuiApplication,
     QKeySequence,
+    QPalette,
     QTextDocument,
 )
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QStackedWidget,
     QTabWidget,
     QToolBar,
@@ -33,13 +37,16 @@ from ..cli import (
     HarAnalyzer,
     Incident,
     OutputFormatter,
+    format_bytes,
+    format_duration_ms,
     generate_json_report,
     load_har_file,
     write_text_atomic,
 )
 from .graphs import GraphsPage
 from .rows import RequestRow, RowFilter, build_rows, endpoint_rows, incident_rows
-from .summary import SummaryPage
+from .style import Switch, card, style_sheet
+from .summary import SummaryPage, verdict
 from .theme import DARK, LIGHT, Theme
 from .waterfall import WaterfallPage
 from .widgets import plain_label, text_browser
@@ -115,12 +122,15 @@ class MainWindow(QMainWindow):
         self.theme = current_theme()
         self.loaded: LoadedCapture | None = None
         self.message = plain_label(WELCOME_TEXT)
+        self.open_button = QPushButton("Open a HAR file…")
+        self.status = plain_label()
+        self.headline = plain_label()
         self.summary_page = SummaryPage()
         self.waterfall_page = WaterfallPage(self.theme)
         self.graphs_page = GraphsPage(self.theme)
         self.report_text = text_browser()
         self.tabs = QTabWidget()
-        self.show_query = QCheckBox("Show query strings")
+        self.show_query = Switch("Show query strings")
         self.export_action = QAction("Export report…", self)
         self._pages = QStackedWidget()
         self._request = 0
@@ -135,7 +145,7 @@ class MainWindow(QMainWindow):
             self.settings.value(LOG_SCALE_SETTING, "false") == "true"
         )
         self.graphs_page.log_scale.toggled.connect(self._log_scale_toggled)
-        self.waterfall_page.set_appearance(self.theme, show_query=False)
+        self._apply_theme()
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._color_scheme_changed)
 
     # ---------------------------------------------------------------- layout
@@ -148,6 +158,7 @@ class MainWindow(QMainWindow):
         open_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
         open_action.triggered.connect(self.choose_file)
         toolbar.addAction(open_action)
+        toolbar.widgetForAction(open_action).setObjectName("primary")
         self.export_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Save))
         self.export_action.setEnabled(False)
         self.export_action.triggered.connect(self.choose_export)
@@ -163,21 +174,57 @@ class MainWindow(QMainWindow):
     def _build_body(self) -> None:
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.message.setWordWrap(True)
+        for label, name in (
+            *((self.message, "welcome"), (self.status, "status"), (self.headline, "headline")),
+        ):
+            label.setObjectName(name)
+        waterfall_card, waterfall_layout = card(margin=4)
+        waterfall_layout.addWidget(self.waterfall_page)
+        report_card, report_layout = card()
+        report_layout.addWidget(self.report_text)
         self.tabs.addTab(self.summary_page, "Summary")
-        self.tabs.addTab(self.waterfall_page, "Waterfall")
+        self.tabs.addTab(waterfall_card, "Waterfall")
         self.tabs.addTab(self.graphs_page, "Graphs")
-        self.tabs.addTab(self.report_text, "Full report")
+        self.tabs.addTab(report_card, "Full report")
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
         self.summary_page.incident_chosen.connect(self._show_incident)
         self.summary_page.host_chosen.connect(self._show_host)
         self.graphs_page.host_clicked.connect(self._show_host)
         self.graphs_page.endpoint_clicked.connect(self._show_endpoint)
         self.graphs_page.request_clicked.connect(self._show_request)
         tabs_page = QWidget()
+        tabs_page.setObjectName("analysis")
         layout = QVBoxLayout(tabs_page)
-        layout.addWidget(self.tabs)
-        self._pages.addWidget(self.message)
+        layout.setContentsMargins(16, 8, 16, 16)
+        layout.setSpacing(10)
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        heading.addWidget(self.status)
+        heading.addWidget(self.headline, 1)
+        layout.addLayout(heading)
+        layout.addWidget(self.tabs, 1)
+        self._pages.addWidget(self._build_welcome())
         self._pages.addWidget(tabs_page)
         self.setCentralWidget(self._pages)
+
+    def _build_welcome(self) -> QWidget:
+        area = QFrame()
+        area.setObjectName("dropArea")
+        layout = QVBoxLayout(area)
+        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setSpacing(20)
+        self.open_button.setObjectName("primary")
+        self.open_button.clicked.connect(self.choose_file)
+        layout.addStretch(1)
+        layout.addWidget(self.message)
+        layout.addWidget(self.open_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(1)
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(48, 32, 48, 48)
+        page_layout.addWidget(area)
+        return page
 
     # ---------------------------------------------------------------- opening a capture
 
@@ -198,6 +245,7 @@ class MainWindow(QMainWindow):
         task.signals.failed.connect(self._show_failure)
         self._tasks[self._request] = task
         self.message.setText(f"Reading {path.name}…")
+        self.open_button.hide()
         self._pages.setCurrentIndex(0)
         QThreadPool.globalInstance().start(task)
 
@@ -211,7 +259,12 @@ class MainWindow(QMainWindow):
         self.waterfall_page.show_rows(loaded.rows)
         self.graphs_page.show_capture(loaded.rows, loaded.report)
         self._show_texts(loaded)
-        self.tabs.setCurrentWidget(self.summary_page)
+        text, status = verdict(loaded.report)
+        self.status.setText(text)
+        self.status.setProperty("status", status)
+        self.status.style().polish(self.status)  # style sheet rules depend on the property
+        self.headline.setText(describe_capture(loaded.report))
+        self._show_tab(self.summary_page)
         self._pages.setCurrentIndex(1)
         self.export_action.setEnabled(True)
         self.analysis_shown.emit()
@@ -222,6 +275,7 @@ class MainWindow(QMainWindow):
         if request != self._request:
             return
         self.loaded = None
+        self.open_button.show()
         self.export_action.setEnabled(False)
         self.message.setText(f"Could not analyze this file.\n\n{text}\n\n{WELCOME_TEXT}")
         self.setWindowTitle(APP_NAME)
@@ -237,8 +291,15 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- from one tab to another
 
+    def _show_tab(self, page: QWidget) -> None:
+        """Open the tab ``page`` is in; some tabs hold it inside a card."""
+        for index in range(self.tabs.count()):
+            tab = self.tabs.widget(index)
+            if tab is not None and (tab is page or tab.isAncestorOf(page)):
+                self.tabs.setCurrentIndex(index)
+
     def _list_requests(self, row_filter: RowFilter, chosen_label: str = "") -> None:
-        self.tabs.setCurrentWidget(self.waterfall_page)
+        self._show_tab(self.waterfall_page)
         self.waterfall_page.apply_filter(row_filter, chosen_label)
 
     @Slot(object)
@@ -262,7 +323,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _show_request(self, entry_index: int) -> None:
-        self.tabs.setCurrentWidget(self.waterfall_page)
+        self._show_tab(self.waterfall_page)
         self.waterfall_page.select_request(entry_index)
 
     # ---------------------------------------------------------------- export
@@ -309,6 +370,14 @@ class MainWindow(QMainWindow):
         if self.loaded:
             self.report_text.setMarkdown(self._markdown(self.loaded))
 
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(style_sheet(self.theme))
+        palette = QPalette()  # reports take their link color from the application
+        palette.setColor(QPalette.ColorRole.Link, QColor(self.theme.answered))
+        QGuiApplication.setPalette(palette)
+        self.show_query.set_colors(self.theme.answered, self.theme)
+        self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
+
     @Slot(bool)
     def _log_scale_toggled(self, enabled: bool) -> None:
         self.settings.setValue(LOG_SCALE_SETTING, "true" if enabled else "false")
@@ -316,7 +385,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _color_scheme_changed(self) -> None:
         self.theme = current_theme()
-        self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
+        self._apply_theme()
         self.graphs_page.set_theme(self.theme)
         if self.loaded:
             self._show_texts(self.loaded)
@@ -332,3 +401,17 @@ class MainWindow(QMainWindow):
         if paths:
             event.acceptProposedAction()
             self.open_capture(paths[0])
+
+
+def describe_capture(report: HarAnalysisReport) -> str:
+    """The capture in one line: size, length, longest request and the tool that made it."""
+    parts = [f"{report.total_requests:,} requests"]
+    if report.capture_start and report.capture_end:
+        length = (report.capture_end - report.capture_start).total_seconds() * 1000
+        parts[0] += f" in {format_duration_ms(length)}"
+    if report.overall_timings.max is not None:
+        parts.append(f"longest {format_duration_ms(report.overall_timings.max)}")
+    parts.append(f"{format_bytes(report.total_bytes_transferred)} transferred")
+    if report.capture_tool:
+        parts.append(report.capture_tool)
+    return "  ·  ".join(parts)

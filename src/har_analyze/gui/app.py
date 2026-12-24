@@ -58,6 +58,7 @@ def main() -> None:
             raise
         sys.exit(MISSING_GUI_TEXT)
 
+    QApplication.setStyle("Fusion")  # the same base for our style sheet on every system
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()

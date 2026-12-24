@@ -21,13 +21,14 @@ from ..cli import (
     tail_label,
     tail_value,
 )
+from .style import card
 from .theme import Theme
 from .widgets import (
     Column,
     FigureTile,
     RowsModel,
     heading_label,
-    plain_label,
+    hint_label,
     table_view,
     text_browser,
 )
@@ -40,6 +41,12 @@ SEVERITY_TEXT = {
     IssueSeverity.LOW: "● Low",
 }
 SERIOUS = frozenset({IssueSeverity.CRITICAL, IssueSeverity.HIGH})
+STATUS_OF = {
+    IssueSeverity.CRITICAL: "critical",
+    IssueSeverity.HIGH: "warning",
+    IssueSeverity.MEDIUM: "warning",
+    IssueSeverity.LOW: "ok",
+}
 HEALTH_TEXT = {
     DomainHealth.CRITICAL: "✖ Critical",
     DomainHealth.DEGRADED: "▲ Degraded",
@@ -49,24 +56,24 @@ HEALTH_RANK = {health: rank for rank, health in enumerate(DomainHealth)}
 BOTTLENECK_TEXT = {"wait": "waiting for server", "network": "network", "client": "browser"}
 
 
-def verdict(report: HarAnalysisReport) -> tuple[str, bool]:
-    """One line on the state of the capture, and whether it is serious."""
+def verdict(report: HarAnalysisReport) -> tuple[str, str]:
+    """The state of the capture in words, and as ``ok``, ``warning`` or ``critical``."""
     if not report.total_requests:
-        return "No requests to analyze", False
+        return "No requests to analyze", "ok"
     findings = [finding for finding in report.key_findings if not finding.frontend]
     if not findings:
-        return "✓ No problems found", False
+        return "✓ No problems found", "ok"
     worst = min((finding.severity for finding in findings), key=SEVERITY_ORDER.index)
     count = len(findings)
     noun = "finding" if count == 1 else "findings"
-    return f"{SEVERITY_TEXT[worst]}: {count} {noun}", worst in SERIOUS
+    return f"{SEVERITY_TEXT[worst]}: {count} {noun}", STATUS_OF[worst]
 
 
 def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
     """Findings in the report's own order, then page loads and general page advice."""
 
     def finding(item: KeyFinding) -> str:
-        color = theme.failed if item.severity in SERIOUS else theme.text
+        color = theme.critical if item.severity in SERIOUS else theme.text
         return (
             f'<p><b><span style="color:{color}">{SEVERITY_TEXT[item.severity]}</span></b> '
             f"{escape(item.summary)}<br>"
@@ -87,8 +94,8 @@ def _pages_html(pages: list[PageSummary], theme: Theme) -> str:
     rows = "".join(
         f"<p>{escape(page.title or page.page_id)}<br>"
         f'<span style="color:{theme.muted_text}">'
-        f"content ready {format_duration_ms(page.dom_content_loaded_ms)}, "
-        f"loaded {format_duration_ms(page.load_ms)}, "
+        f"content ready {escape(format_duration_ms(page.dom_content_loaded_ms))}, "
+        f"loaded {escape(format_duration_ms(page.load_ms))}, "
         f"{page.request_count:,} requests, {page.failed_count:,} failed</span></p>"
         for page in pages
     )
@@ -104,10 +111,6 @@ class SummaryPage(QWidget):
     def __init__(self) -> None:
         """Create an empty page."""
         super().__init__()
-        self.verdict = heading_label("")
-        font = self.verdict.font()
-        font.setPointSizeF(font.pointSizeF() * 1.4)
-        self.verdict.setFont(font)
         self.requests = FigureTile("Requests")
         self.failed = FigureTile("Failed")
         self.typical = FigureTile("Typical response")
@@ -130,33 +133,33 @@ class SummaryPage(QWidget):
 
     def _build_layout(self) -> None:
         tiles = QHBoxLayout()
+        tiles.setSpacing(12)
         for tile in (
             *(self.requests, self.failed, self.typical),
             *(self.tail, self.transferred, self.duration),
         ):
             tiles.addWidget(tile, 1)
-        tables = QWidget()
-        tables_layout = QVBoxLayout(tables)
-        tables_layout.setContentsMargins(0, 0, 0, 0)
+        findings, findings_layout = card(margin=8)
+        findings_layout.addWidget(self.findings)
+        tables, tables_layout = card(margin=12)
         tables_layout.addWidget(self.incident_title)
         tables_layout.addWidget(self.incidents, 1)
         tables_layout.addWidget(heading_label("Hosts"))
         tables_layout.addWidget(self.hosts, 1)
-        tables_layout.addWidget(plain_label("Double-click a row to see its requests."))
+        tables_layout.addWidget(hint_label("Double-click a row to see its requests."))
         body = QSplitter(Qt.Orientation.Horizontal)
-        body.addWidget(self.findings)
+        body.setHandleWidth(12)
+        body.addWidget(findings)
         body.addWidget(tables)
         body.setSizes([560, 720])
         layout = QVBoxLayout(self)
-        layout.addWidget(self.verdict)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
         layout.addLayout(tiles)
         layout.addWidget(body, 1)
 
     def show_report(self, report: HarAnalysisReport, theme: Theme) -> None:
         """Show ``report``."""
-        text, is_serious = verdict(report)
-        self.verdict.setText(text)
-        self.verdict.setStyleSheet(f"color: {theme.failed}" if is_serious else "")
         self._show_figures(report, theme)
         self.findings.setHtml(findings_html(report, theme))
         failures = sum(incident.failure_count for incident in report.incidents)
@@ -179,7 +182,7 @@ class SummaryPage(QWidget):
         remark = f"{failed / total * 100:.1f}% of requests" if total else ""
         if aborted:
             remark += f", {aborted:,} cancelled"
-        self.failed.show_figure(f"{failed:,}", remark, color=theme.failed if failed else "")
+        self.failed.show_figure(f"{failed:,}", remark, color=theme.critical if failed else "")
         timings = report.overall_timings
         measured = f"of {timings.count:,} measured" if timings.count else "nothing measured"
         self.typical.show_figure(format_duration_ms(known_ms(timings.p50)), f"median {measured}")

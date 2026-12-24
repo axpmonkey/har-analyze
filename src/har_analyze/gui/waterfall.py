@@ -14,12 +14,10 @@ from PySide6.QtGui import (
     QColor,
     QGuiApplication,
     QPainter,
-    QPalette,
     QPen,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
@@ -38,13 +36,15 @@ from PySide6.QtWidgets import (
 
 from ..cli import format_bytes, format_duration_ms
 from .rows import Phase, RequestRow, RowFilter, display_name, distinct
-from .theme import Theme
+from .style import ChoiceBox, Switch
+from .theme import LIGHT, Theme
 from .widgets import (
     AnyIndex,
     Column,
     Legend,
     RowsModel,
     configure_table,
+    hint_label,
     plain_label,
     text_browser,
 )
@@ -53,8 +53,8 @@ ALL_HOSTS = "All hosts"
 ALL_KINDS = "All types"
 NOT_RECORDED = "-"
 WATERFALL_COLUMN = 8
-COLUMN_WIDTHS = (48, 60, 140, 180, 190, 78, 84, 72)
-SHRINKING_COLUMNS = {2: 64, 3: 90, 4: 90, 5: 60}  # column: narrowest width, on small windows
+COLUMN_WIDTHS = (44, 68, 150, 190, 200, 88, 94, 72)
+SHRINKING_COLUMNS = {2: 64, 3: 110, 4: 110, 5: 74}  # column: narrowest width, on small windows
 WATERFALL_MIN_SHARE = 0.4
 TICK_STEPS = (1.0, 2.0, 5.0)
 MIN_SPAN_MS = 1.0
@@ -154,7 +154,7 @@ class TimeHeader(QHeaderView):
         """Create the header of a table that shows ``time_view``."""
         super().__init__(Qt.Orientation.Horizontal, parent)
         self._time_view = time_view
-        self.grid_color = "#dddddd"
+        self.theme = LIGHT
         self.setSectionsClickable(True)
         self.setHighlightSections(False)
 
@@ -165,10 +165,12 @@ class TimeHeader(QHeaderView):
             return
         painter.save()
         area = plot_area(rect)
-        painter.fillRect(rect, self.palette().color(QPalette.ColorRole.Button))
+        painter.fillRect(rect, QColor(self.theme.surface))
         painter.setClipRect(rect)
-        ticks = draw_grid(painter, area, self._time_view, self.grid_color)
-        painter.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+        ticks = draw_grid(painter, area, self._time_view, self.theme.grid)
+        painter.setPen(QColor(self.theme.border))
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        painter.setPen(QColor(self.theme.muted_text))
         for tick in ticks:
             left = self._time_view.x(tick, area) + 4
             painter.drawText(
@@ -203,7 +205,7 @@ class WaterfallDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
         if option.state & QStyle.StateFlag.State_Selected:
             # The highlight would hide phases of a similar color, so it stops before the bars
-            painter.fillRect(option.rect, option.palette.color(QPalette.ColorRole.Base))
+            painter.fillRect(option.rect, QColor(self.theme.surface))
         rect = option.rect
         painter.save()
         painter.setClipRect(rect)
@@ -311,7 +313,7 @@ def details_html(row: RequestRow, theme: Theme, *, show_query: bool) -> str:
     ]
     phases = "".join(
         f'<tr><td><span style="color:{theme.phases[phase]}">&#9632;</span> {escape(phase)}</td>'
-        f'<td align="right">{format_duration_ms(row.phases.get(phase, -1.0))}</td></tr>'
+        f'<td align="right">{escape(format_duration_ms(row.phases.get(phase, -1.0)))}</td></tr>'
         for phase in Phase
     )
     if row.unexplained_ms >= 1:
@@ -319,7 +321,7 @@ def details_html(row: RequestRow, theme: Theme, *, show_query: bool) -> str:
             f'<tr><td>Not broken down</td><td align="right">'
             f"{format_duration_ms(row.unexplained_ms)}</td></tr>"
         )
-    total = format_duration_ms(row.total_ms)
+    total = escape(format_duration_ms(row.total_ms))
     timing = (
         f'<table cellspacing="0" cellpadding="2">{phases}'
         f'<tr><td><b>Total</b></td><td align="right"><b>{total}</b></td></tr></table>'
@@ -352,6 +354,7 @@ class WaterfallPage(QWidget):
             tip_of=lambda row: f"{row.method} {row.host}{self._path(row)}\n{status_text(row)}",
         )
         self.table = QTableView()
+        self.table.setObjectName("waterfall")
         self.header = TimeHeader(self.time_view, self.table)
         self.table.setHorizontalHeader(self.header)
         self.table.setModel(self.model)
@@ -367,9 +370,9 @@ class WaterfallPage(QWidget):
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
 
         self.search = QLineEdit()
-        self.host_choice = QComboBox()
-        self.kind_choice = QComboBox()
-        self.problems_only = QCheckBox("Failures only")
+        self.host_choice = ChoiceBox()
+        self.kind_choice = ChoiceBox()
+        self.problems_only = Switch("Failures only")
         self.chosen_button = QPushButton()
         self.count_label = plain_label()
         self.legend = Legend()
@@ -402,7 +405,7 @@ class WaterfallPage(QWidget):
         axis_controls = QHBoxLayout()
         axis_controls.addWidget(self.legend)
         axis_controls.addStretch(1)
-        axis_controls.addWidget(plain_label("Click a request for details. Ctrl/⌘ + scroll zooms."))
+        axis_controls.addWidget(hint_label("Click a request for details. Ctrl/⌘ + scroll zooms."))
         actions: tuple[tuple[str, str, Callable[[], None]], ...] = (
             ("-", "Show more time", lambda: self.time_view.zoom(1 / ZOOM_STEP**2)),
             ("+", "Show less time", lambda: self.time_view.zoom(ZOOM_STEP**2)),
@@ -410,6 +413,7 @@ class WaterfallPage(QWidget):
         )
         for text, tip, action in actions:
             button = QToolButton()
+            button.setObjectName("small")
             button.setText(text)
             button.setToolTip(tip)
             button.clicked.connect(action)
@@ -451,7 +455,7 @@ class WaterfallPage(QWidget):
 
     def _text_color(self, row: RequestRow) -> str | None:
         if row.is_problem:
-            return self.theme.failed
+            return self.theme.critical
         is_quiet = row.local_source or row.error_category
         return self.theme.muted_text if is_quiet else None
 
@@ -475,7 +479,8 @@ class WaterfallPage(QWidget):
         """Change colors, and whether query values are readable."""
         self.theme = self.delegate.theme = theme
         self.show_query = show_query
-        self.header.grid_color = theme.grid
+        self.header.theme = theme
+        self.problems_only.set_colors(theme.failed, theme)
         self.legend.set_items(
             [*((str(phase), theme.phases[phase]) for phase in Phase), ("Failed", theme.failed)]
         )

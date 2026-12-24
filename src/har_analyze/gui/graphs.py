@@ -14,7 +14,6 @@ from typing import Any, override
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox,
     QHBoxLayout,
     QScrollArea,
     QSplitter,
@@ -32,9 +31,10 @@ from ..cli import (
     tail_value,
 )
 from .rows import Phase, RequestRow, host_phases, time_buckets
+from .style import Switch, card
 from .theme import Theme
 from .waterfall import format_offset, status_text
-from .widgets import Bar, BarList, BarSegment, Legend, heading_label, plain_label
+from .widgets import Bar, BarList, BarSegment, Legend, heading_label, hint_label
 
 BAR_ROWS = 12
 LEFT_AXIS_WIDTH = 70
@@ -93,13 +93,13 @@ class GraphsPage(QWidget):
         self.theme = theme
         self._rows: list[RequestRow] = []
         self._report: HarAnalysisReport | None = None
-        self.log_scale = QCheckBox("Log scale")
-        self.scatter_note = plain_label()
+        self.log_scale = Switch("Log scale")
+        self.scatter_note = hint_label()
         self.outcome_legend = Legend()
         self.phase_legend = Legend()
         self.count_title = heading_label("Requests started")
         self.host_bars = BarList()
-        self.host_note = plain_label()
+        self.host_note = hint_label()
         self.endpoint_bars = BarList()
         self._duration_axis = DurationAxis("left")
         self.time_plot = self._plot({"left": self._duration_axis})
@@ -126,8 +126,7 @@ class GraphsPage(QWidget):
         return plot
 
     def _build_layout(self) -> None:
-        over_time = QWidget()
-        time_layout = QVBoxLayout(over_time)
+        over_time, time_layout = card(margin=12)
         time_layout.addLayout(
             _titled(
                 "Response time by start time",
@@ -148,16 +147,18 @@ class GraphsPage(QWidget):
         )
         endpoints = self._bars_side(
             _titled("Slowest endpoints"),
-            plain_label("Wait for the first byte: median (solid) and tail (pale). 5xx left out."),
+            hint_label("Wait for the first byte: median (solid) and tail (pale). 5xx left out."),
             bars=self.endpoint_bars,
         )
         bars = QSplitter(Qt.Orientation.Horizontal)
         bars.addWidget(hosts)
         bars.addWidget(endpoints)
+        bars.setHandleWidth(12)
         bars.setSizes([640, 640])
         whole = QSplitter(Qt.Orientation.Vertical)
         whole.addWidget(over_time)
         whole.addWidget(bars)
+        whole.setHandleWidth(12)
         whole.setSizes([440, 340])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -171,8 +172,7 @@ class GraphsPage(QWidget):
         area.setFrameShape(QScrollArea.Shape.NoFrame)
         area.viewport().setAutoFillBackground(False)
         bars.setAutoFillBackground(False)
-        side = QWidget()
-        layout = QVBoxLayout(side)
+        side, layout = card(margin=12)
         layout.addLayout(title)
         for note in notes:
             layout.addWidget(note)
@@ -193,6 +193,7 @@ class GraphsPage(QWidget):
 
     def _draw(self) -> None:
         theme = self.theme
+        self.log_scale.set_colors(theme.answered, theme)
         self.outcome_legend.set_items(
             [
                 ("Answered", theme.answered),

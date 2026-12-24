@@ -19,6 +19,7 @@ FAILED_EVERY = 20
 RESPONSE_BYTES = 1200
 MILLISECONDS_BETWEEN_REQUESTS = 50
 TIME_LIMIT_SECONDS = 180
+TOLERANCE = 1e-6  # floating point only
 SECRET = "smoke-test-secret"
 PICTURES = ("summary.png", "waterfall.png", "graphs.png", "full-report.png")
 
@@ -101,11 +102,12 @@ def differences(report: dict[str, object]) -> list[str]:
     return [
         f"{name}: expected {expected}, reported {reported}"
         for name, (expected, reported) in expected_and_reported.items()
-        if not isinstance(reported, int | float) or abs(reported - expected) > 1e-6
+        if not isinstance(reported, int | float) or abs(reported - expected) > TOLERANCE
     ]
 
 
 def main() -> int:
+    """Run the program on the capture; 0 when its files and figures are right."""
     program, folder = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     capture = folder / "made up.har"  # the space is deliberate

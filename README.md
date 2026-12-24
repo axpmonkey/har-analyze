@@ -141,6 +141,11 @@ uv tool install ".[gui]"          # from the clone made under Install
 har-analyze-gui capture.har
 ```
 
+On Windows, `har-analyze-gui.exe` from the
+[releases page](https://github.com/axpmonkey/har-analyze/releases) is the same window without
+installing Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare
+the file with the published `.sha256`, then choose **More info** and **Run anyway**.
+
 Without a file name it opens empty; use **Open** or drop a HAR file on it.
 
 | Tab | What it shows |
@@ -250,3 +255,12 @@ We built a test website that keeps its own record of everything it sends, then v
 it with each supported browser, saved the browser's recording, and compared HAR
 Analyze's report with the website's record. They matched on every request. The few
 things a browser's recording leaves out are listed under [Limits](#limits).
+
+## License
+
+HAR Analyze is under the [MIT license](LICENSE): you may use, change and share it, including
+commercially, as long as the copyright notice stays with it.
+
+The Windows program also contains Python, Qt for Python (LGPL v3) and other open-source packages,
+each under its own license. Their license texts are in `THIRD-PARTY-LICENSES.txt`, published
+beside the program. If you pass the program on, pass that file and `LICENSE.txt` on with it.

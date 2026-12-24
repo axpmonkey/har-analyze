@@ -60,6 +60,7 @@ def python_license() -> str:
 
 
 def main() -> int:
+    """Write the license texts to the file named on the command line."""
     packages = sorted(distributions(), key=lambda package: package.name.lower())
     versions = {package.name: package.version for package in packages}
     parts = [

@@ -1,8 +1,10 @@
 [project]
 name = "har-analyze"
-version = "0.1.0"
+version = "0.2.0"
 description = "HAR file analyzer with deterministic performance insights"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14,<3.16"
 
 dependencies = [

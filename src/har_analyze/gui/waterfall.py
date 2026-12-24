@@ -9,7 +9,15 @@ from html import escape
 from typing import cast, override
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QRectF, QSize, Qt, Signal, Slot
-from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QPen, QWheelEvent
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QGuiApplication,
+    QPainter,
+    QPalette,
+    QPen,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -46,6 +54,8 @@ ALL_KINDS = "All types"
 NOT_RECORDED = "-"
 WATERFALL_COLUMN = 8
 COLUMN_WIDTHS = (48, 60, 140, 180, 190, 78, 84, 72)
+SHRINKING_COLUMNS = {2: 64, 3: 90, 4: 90, 5: 60}  # column: narrowest width, on small windows
+WATERFALL_MIN_SHARE = 0.4
 TICK_STEPS = (1.0, 2.0, 5.0)
 MIN_SPAN_MS = 1.0
 ZOOM_STEP = 1.25
@@ -150,10 +160,8 @@ class TimeHeader(QHeaderView):
 
     @override
     def paintSection(self, painter: QPainter, rect: QRect, logicalIndex: int, /) -> None:
-        painter.save()
-        super().paintSection(painter, rect, logicalIndex)
-        painter.restore()
         if logicalIndex != WATERFALL_COLUMN:
+            super().paintSection(painter, rect, logicalIndex)
             return
         painter.save()
         area = plot_area(rect)
@@ -353,6 +361,8 @@ class WaterfallPage(QWidget):
         for column, width in enumerate(COLUMN_WIDTHS):
             self.table.setColumnWidth(column, width)
         self.header.setStretchLastSection(True)
+        self._columns_set_by_hand = False
+        self.header.sectionResized.connect(self._section_resized)
         self.table.viewport().installEventFilter(self)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
 
@@ -558,6 +568,24 @@ class WaterfallPage(QWidget):
         full = self.time_view.full
         self.time_view.move_to(full[0] + value / SCROLL_STEPS * (full[1] - full[0]))
 
+    def _fit_columns(self) -> None:
+        """Give the waterfall its share of the width, until a column is resized by hand."""
+        if self._columns_set_by_hand:
+            return
+        room = self.table.viewport().width() * (1 - WATERFALL_MIN_SHARE)
+        excess = max(sum(COLUMN_WIDTHS) - room, 0.0)
+        spare = sum(COLUMN_WIDTHS[column] - least for column, least in SHRINKING_COLUMNS.items())
+        share = min(excess / spare, 1.0)
+        for column, least in SHRINKING_COLUMNS.items():
+            width = COLUMN_WIDTHS[column]
+            self.table.setColumnWidth(column, round(width - (width - least) * share))
+
+    @Slot(int, int, int)
+    def _section_resized(self, column: int, _old: int, _new: int) -> None:
+        dragging = QGuiApplication.mouseButtons() & Qt.MouseButton.LeftButton
+        if dragging and self.header.underMouse() and column != WATERFALL_COLUMN:
+            self._columns_set_by_hand = True
+
     def waterfall_area(self) -> QRectF:
         """Where the waterfall column draws, in the table's own coordinates."""
         left = self.table.columnViewportPosition(WATERFALL_COLUMN)
@@ -567,6 +595,8 @@ class WaterfallPage(QWidget):
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self.table.viewport() and event.type() == QEvent.Type.Wheel:
             return self._wheel(cast("QWheelEvent", event))
+        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            self._fit_columns()
         return super().eventFilter(watched, event)
 
     def _wheel(self, event: QWheelEvent) -> bool:

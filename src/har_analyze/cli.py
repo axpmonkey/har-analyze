@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from fnmatch import fnmatchcase
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Self, cast
 from urllib.parse import parse_qsl, urljoin, urlparse, urlsplit
@@ -35,6 +36,7 @@ from pydantic import (
     Field,
     ValidationError,
     ValidationInfo,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -365,6 +367,22 @@ def normalize_http_version(value: str) -> str:
     return value.strip()
 
 
+def _initiator_url(value: object) -> str:
+    """Keep the direct parser URL or top script frame only."""
+    if not isinstance(value, dict):
+        return ""
+    source = cast("dict[str,object]", value)
+    url = source.get("url")
+    stack = source.get("stack")
+    if isinstance(stack, dict):
+        frames = cast("dict[str,object]", stack).get("callFrames")
+        if isinstance(frames, list) and frames:
+            first = cast("list[object]", frames)[0]
+            if isinstance(first, dict):
+                url = cast("dict[str,object]", first).get("url")
+    return url if isinstance(url, str) else ""
+
+
 class HarEntry(LenientHarModel):
     """Single HTTP transaction."""
 
@@ -379,6 +397,7 @@ class HarEntry(LenientHarModel):
     from_cache: str | None = Field(None, alias="_fromCache")
     resource_type: str | None = Field(None, alias="_resourceType")
     pageref: str | None = None
+    initiator_url: str = Field(default="", exclude=True)
     websocket_message_count: int = 0
     started_date_time_raw: str = ""  # startedDateTime exactly as written in the HAR
     timestamp_assumed_utc: bool = False  # startedDateTime had no UTC offset
@@ -397,6 +416,7 @@ class HarEntry(LenientHarModel):
         raw = dict(cast("dict[str, Any]", data))
         if "startedDateTime" in raw and "started_date_time_raw" not in raw:
             raw["started_date_time_raw"] = str(raw["startedDateTime"])
+        raw["initiator_url"] = _initiator_url(raw.pop("_initiator", None))
         messages = raw.pop(WEBSOCKET_MESSAGES_FIELD, None)
         if isinstance(messages, list):
             raw["websocket_message_count"] = len(cast("list[object]", messages))
@@ -806,9 +826,29 @@ DEFAULT_EXPECTED_RULES: tuple[str, ...] = (
 )
 
 
+WAIT_PROFILES: dict[str, tuple[float, float, float]] = {
+    "interactive": (500, 2000, 5000),
+    "enterprise": (1000, 5000, 10000),
+    "reporting": (5000, 15000, 30000),
+}
+
+
+def _parse_wait_limits(value: str) -> tuple[float, float, float]:
+    try:
+        warning, high, critical = map(float, value.split(","))
+        if 0 <= warning < high < critical and math.isfinite(critical):
+            return warning, high, critical
+    except ValueError:
+        pass
+    raise ValueError("Expected increasing finite wait thresholds in ms: WARNING,HIGH,CRITICAL")
+
+
 class AnalyzerSettings(BaseModel):
     """User-tunable thresholds and rules (printed in every report)."""
 
+    profile: str = "compatibility"
+    custom_limits: str = ""
+    wait_overrides: dict[str, str] = Field(default_factory=dict)
     slow_endpoint_ms: float = Field(default=10_000, ge=0, allow_inf_nan=False)
     duration_exceeded_ms: float = Field(default=30_000, ge=0, allow_inf_nan=False)
     large_payload_bytes: int = Field(default=1_048_576, ge=0)
@@ -820,6 +860,43 @@ class AnalyzerSettings(BaseModel):
     timeout_cluster_tolerance_pct: float = Field(default=2.0, gt=0, le=100, allow_inf_nan=False)
     expected_rules: list[str] = Field(default_factory=lambda: list(DEFAULT_EXPECTED_RULES))
     path_rules: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_profile(self) -> Self:
+        if self.profile not in (*WAIT_PROFILES, "compatibility", "custom"):
+            raise ValueError("Choose compatibility, interactive, enterprise, reporting or custom")
+        if self.custom_limits and self.profile != "custom":
+            raise ValueError("--wait-limits requires --profile custom")
+        if self.profile != "compatibility":
+            limits = self.limits("")
+            if "slow_endpoint_ms" in self.model_fields_set and self.slow_endpoint_ms != limits[0]:
+                raise ValueError("Use --slow-ms alone or choose a performance profile")
+            self.slow_endpoint_ms = limits[0]
+        for pattern, value in self.wait_overrides.items():
+            if not pattern.startswith("/"):
+                raise ValueError("Endpoint overrides use /path*=WARNING,HIGH,CRITICAL")
+            _parse_wait_limits(value)
+        return self
+
+    def limits(self, path: str) -> tuple[float, float, float]:
+        """Return warning, high and critical wait thresholds in milliseconds."""
+        for pattern, value in self.wait_overrides.items():
+            if fnmatchcase(path, pattern):
+                return _parse_wait_limits(value)
+        if self.profile == "custom":
+            return _parse_wait_limits(self.custom_limits)
+        return WAIT_PROFILES.get(
+            self.profile, (self.slow_endpoint_ms, self.slow_endpoint_ms, math.inf)
+        )
+
+    def wait_severity(self, url: str, wait: float) -> IssueSeverity | None:
+        """Apply the first matching path rule, then the selected profile."""
+        warning, high, critical = self.limits(urlsplit(url).path)
+        if wait > critical:
+            return IssueSeverity.CRITICAL
+        if wait > high:
+            return IssueSeverity.HIGH
+        return IssueSeverity.MEDIUM if wait > warning else None
 
 
 _STATUS_PATTERN_RE = re.compile(r"^[1-5](?:[0-9]{2}|xx)$")
@@ -1066,8 +1143,7 @@ NETWORK_ERROR_HINTS: dict[str, str] = {
     "dns": "the hostname did not resolve on the client",
     "tls": "certificate or TLS protocol setup",
     "empty_response": (
-        "the connection was closed before any response bytes (an httpd reverse proxy does "
-        "this on purpose when its backend read fails on a kept-alive client connection)"
+        "the connection closed before any response bytes. Check proxy and upstream logs"
     ),
     "truncated_response": (
         "the response was cut off mid-stream (proxy timeout during a streamed response, "
@@ -1421,9 +1497,7 @@ REQUEST_HEADER_BLOCK_LIMIT_BYTES = 8_192
 REQUEST_HEADER_FIELD_LIMIT_BYTES = 8_190
 REQUEST_HEADER_NEAR_LIMIT_BYTES = 6_144
 REQUEST_HEADER_LIMIT_NOTE = (
-    "compare with Tomcat maxHttpRequestHeaderSize (8192 bytes by default for the request "
-    "line and headers), httpd LimitRequestFieldSize (8190 bytes per field by default), "
-    "or nginx large_client_header_buffers (one buffer per field)"
+    "check effective request line, header block and individual field limits at each hop"
 )
 HEADER_SIZE_STATUSES = frozenset({400, 431})
 
@@ -1893,6 +1967,14 @@ class TimingStatistics(BaseModel):
     mean: float | None = None
     total_duration_ms: float = 0.0
 
+    @field_serializer("p95", when_used="json")
+    def _reported_p95(self, value: float | None) -> float | None:
+        return value if self.count >= MIN_SAMPLES_FOR_TAIL_PERCENTILES else None
+
+    @field_serializer("p99", when_used="json")
+    def _reported_p99(self, value: float | None) -> float | None:
+        return value if self.count >= MIN_SAMPLES_FOR_P99 else None
+
 
 def known_ms(value: float | None) -> float:
     """A statistic for display: -1 (shown as "-") when there were no samples."""
@@ -1942,8 +2024,17 @@ class EndpointStats(BaseModel):
     last_seen: datetime
     examples: list[str] = Field(default_factory=list)  # concrete URLs behind the template
     server_timings: dict[str, TimingStatistics] = Field(default_factory=dict)
-    # Wait for the first byte (total minus queueing when wait is not recorded) of the
-    # responses that were not 5xx: what "slow endpoint" is judged on.
+    failed_urls: set[str] = Field(default_factory=set, exclude=True)
+    successful_urls: set[str] = Field(default_factory=set, exclude=True)
+    network_success_count: int = 0
+    local_count: int = 0
+    successful_wait_timings: TimingStatistics = Field(default_factory=TimingStatistics)
+    served_total_timings: TimingStatistics = Field(default_factory=TimingStatistics)
+    served_network_timings: TimingStatistics = Field(default_factory=TimingStatistics)
+    served_receive_ms: float = 0
+    served_queue_ms: float = 0
+    served_send_ms: float = 0
+    # Recorded waits and corresponding totals from the same non-5xx samples.
     served_wait_timings: TimingStatistics = Field(default_factory=TimingStatistics)
 
 
@@ -2064,6 +2155,10 @@ class CacheAnalysis(BaseModel):
     browser_cache_hit_count: int = 0  # served from memory/disk cache
     network_download_count: int = 0  # 200 responses with evidence of network activity
     unknown_cache_count: int = 0  # 200 responses lacking sufficient evidence
+    possible_savings_bytes: int = 0
+    repeated_url_count: int = 0
+    static_repeat_count: int = 0
+    static_repeat_bytes: int = 0
     repeated_download_request_count: int = 0  # network 200s for a URL fetched 2+ times
     repeated_downloads: list[dict[str, Any]]  # [{url, count, total_bytes}]
     missing_cache_control_count: int
@@ -2088,6 +2183,8 @@ class ElapsedBreakdown(BaseModel):
     capture_ms: float
     in_flight_ms: float  # at least one request was open
     idle_ms: float
+    indeterminate_ms: float = 0
+    concurrent_ms: float = 0
     endpoints: list[EndpointElapsed]  # the longest alone first
 
 
@@ -2132,6 +2229,14 @@ class KeyFinding(BaseModel):
     severity: IssueSeverity
     summary: str
     recommendation: str
+    confidence: str = "medium"
+    interpretation: str = ""
+
+    @property
+    def guidance(self) -> str:
+        """Keep the confidence in the observation separate from follow-up advice."""
+        return f"Confidence {self.confidence}. {self.interpretation} Next: {self.recommendation}"
+
     frontend: bool = False  # generic front-end advice, shown in an informational section
 
 
@@ -2179,6 +2284,7 @@ class TimeoutCluster(BaseModel):
     endpoints: dict[str, int]  # endpoint template -> count
     first_seen: datetime
     last_seen: datetime
+    near_success_count: int = 0
     matching_settings: list[str] = Field(default_factory=list)
 
 
@@ -2333,12 +2439,45 @@ class BackendNodeStats(BaseModel):
     timings: TimingStatistics
 
 
+class DependencyPath(BaseModel):
+    """Sequential linked requests, with gaps reported separately from activity."""
+
+    requests: list[int]
+    links: list[str]
+    span_ms: float
+    active_ms: float
+
+
+class TransferEvidence(BaseModel):
+    """Independent observations. Header and body totals can cover different subsets."""
+
+    recorded_bytes: int = 0
+    recorded_count: int = 0
+    reconstructed_bytes: int = 0
+    reconstructed_count: int = 0
+    body_only_bytes: int = 0
+    headers_bytes: int = 0
+    headers_count: int = 0
+    encoded_bytes: int = 0
+    encoded_count: int = 0
+    decoded_bytes: int = 0
+    decoded_count: int = 0
+
+
 class HarAnalysisReport(BaseModel):
     """Complete analysis report."""
 
     total_requests: int
     total_duration_ms: float
     total_bytes_transferred: int
+    transfer_evidence: TransferEvidence = Field(default_factory=TransferEvidence)
+    investigations: list[tuple[str, str, str]] = Field(default_factory=list)
+    dependencies: list[DependencyPath] = Field(default_factory=list)
+    background_candidates: dict[str, int] = Field(default_factory=dict)
+    successful_timings: TimingStatistics = Field(default_factory=TimingStatistics)
+    failed_timings: TimingStatistics = Field(default_factory=TimingStatistics)
+    slow_dns_count: int = 0
+    queued_http11_count: int = 0
     overall_timings: TimingStatistics
     blocked_timings: TimingStatistics
     dns_timings: TimingStatistics
@@ -2411,6 +2550,16 @@ class HarAnalysisReport(BaseModel):
     pages: list[PageSummary] = Field(default_factory=list)
     error_body_count: int = 0  # 4xx/5xx responses whose body text the capture kept
     error_response_count: int = 0  # 4xx/5xx responses in all
+
+    @property
+    def headline_severity(self) -> IssueSeverity | None:
+        """Highest priority across operational findings and incidents."""
+        return min(
+            [f.severity for f in self.key_findings if not f.frontend]
+            + [incident.severity for incident in self.incidents],
+            key=list(IssueSeverity).index,
+            default=None,
+        )
 
 
 # =============================================================================
@@ -2486,6 +2635,12 @@ class HarAnalyzer:
         if status < self.HTTP_STATUS_SERVER_ERROR_MIN:
             return RequestOutcome.CLIENT_ERROR
         return RequestOutcome.SERVER_ERROR
+
+    def _successful(self, entry: HarEntry) -> bool:
+        return (
+            HTTP_STATUS_OK <= entry.response.status < HTTP_STATUS_MULTIPLE_CHOICES
+            and self.outcome(entry) == RequestOutcome.SUCCESS
+        )
 
     def is_problem(self, entry: HarEntry) -> bool:
         """Return True for real failures: network errors, non-expected 4xx/5xx."""
@@ -2734,7 +2889,7 @@ class HarAnalyzer:
             transfer_body_only_count=sum(
                 not self.is_served_locally(e)
                 and e.response.status != 0
-                and e.response.transfer_size is None
+                and (e.response.transfer_size is None or e.response.transfer_size < 0)
                 and e.response.headers_size < 0
                 and e.response.body_size >= 0
                 for e in entries
@@ -2759,8 +2914,241 @@ class HarAnalyzer:
                 for e in entries
             ),
         )
-        report.key_findings = self._generate_key_findings(report)
+        if "HTTP/3" in report.http_version_distribution:
+            for phase in report.phase_breakdown:
+                if phase.phase_name == "TCP connect":
+                    phase.phase_name = "Connect (excl. TLS)"
+        report.dependencies = self._dependencies(entries)
+        report.background_candidates = self._background_candidates(entries)
+        report.transfer_evidence = self._transfer_evidence(entries)
+        report.successful_timings = self._compute_timing_stats(
+            [e.time for e in measured if self._successful(e)]
+        )
+        report.failed_timings = self._compute_timing_stats(
+            [e.time for e in measured if self.is_problem(e)]
+        )
+        report.slow_dns_count = sum(e.timings.dns > self.DNS_P95_THRESHOLD_MS for e in measured)
+        report.queued_http11_count = sum(
+            e.http_version == "HTTP/1.1" and e.timings.blocked > self.settings.blocking_ms
+            for e in measured
+        )
+        self._near_timeouts(report, measured)
+        findings = self._diagnostic_findings(measured)
+        report.key_findings = self._generate_key_findings(report, findings)
+        report.investigations = _opportunities(report)
         return report
+
+    def _transfer_evidence(self, entries: list[HarEntry]) -> TransferEvidence:
+        totals = TransferEvidence()
+        for entry in entries:
+            if self.is_served_locally(entry):
+                continue
+            response = entry.response
+            if response.transfer_size is not None and response.transfer_size >= 0:
+                totals.recorded_count += 1
+                totals.recorded_bytes += response.transfer_size
+            elif response.status and response.body_size >= 0:
+                if response.headers_size >= 0:
+                    totals.reconstructed_count += 1
+                    totals.reconstructed_bytes += response.headers_size + response.body_size
+                else:
+                    totals.body_only_bytes += response.body_size
+            if not response.status:
+                continue
+            if response.headers_size >= 0:
+                totals.headers_count += 1
+                totals.headers_bytes += response.headers_size
+            if response.body_size >= 0:
+                totals.encoded_count += 1
+                totals.encoded_bytes += response.body_size
+            decoded = decoded_body_bytes(entry)
+            if decoded >= 0:
+                totals.decoded_count += 1
+                totals.decoded_bytes += decoded
+        return totals
+
+    def _dependencies(self, entries: list[HarEntry]) -> list[DependencyPath]:
+        """Trace unique initiators and redirects on one page without inferring from time alone."""
+        ordered = sorted(entries, key=lambda e: (e.started_date_time, e.entry_index))
+        redirects = {id(child): parent for parent, child in self._link_redirects(ordered).items()}
+        by_id = {id(e): e for e in ordered}
+        previous: dict[tuple[str | None, str], HarEntry | None] = {}
+        parents: dict[int, tuple[int, str]] = {}
+        roots: dict[int, HarEntry] = {}
+        leaves: dict[int, HarEntry] = {}
+        for entry in ordered:
+            key = (entry.pageref, entry.request.url.split("#", 1)[0])
+            parent = by_id.get(redirects.get(id(entry), -1))
+            link = "redirect"
+            if not parent and entry.initiator_url:
+                parent = previous.get((entry.pageref, entry.initiator_url.split("#", 1)[0]))
+                link = "initiator"
+            previous[key] = None if key in previous else entry
+            if (
+                parent is None
+                or parent.time < 0
+                or entry.time < 0
+                or entry_end_time(parent) > entry.started_date_time
+            ):
+                continue
+            parents[id(entry)] = (id(parent), link)
+            roots[id(entry)] = roots.get(id(parent), parent)
+            leaves.pop(id(parent), None)
+            leaves[id(entry)] = entry
+
+        def span(entry: HarEntry) -> float:
+            return (
+                entry_end_time(entry) - roots[id(entry)].started_date_time
+            ).total_seconds() * 1000
+
+        paths: list[DependencyPath] = []
+        for leaf in sorted(leaves.values(), key=span, reverse=True)[:10]:
+            current = leaf
+            indexes = [leaf.entry_index]
+            links: list[str] = []
+            active = leaf.time
+            while id(current) in parents:
+                parent_id, link = parents[id(current)]
+                current = by_id[parent_id]
+                indexes.append(current.entry_index)
+                links.append(link)
+                active += current.time
+            paths.append(
+                DependencyPath(
+                    requests=indexes[::-1], links=links[::-1], span_ms=span(leaf), active_ms=active
+                )
+            )
+        return paths
+
+    POLL_MIN_SAMPLES = 4
+    POLL_MIN_INTERVAL = 1.0
+    POLL_TOLERANCE = 0.1
+
+    def _background_candidates(self, entries: list[HarEntry]) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        starts: dict[str, list[datetime]] = defaultdict(list)
+        for entry in entries:
+            path = urlsplit(entry.request.url).path.lower()
+            if re.search(r"/(heartbeat|keep-?alive|ping)(/|$)", path):
+                counts["heartbeat or keepalive"] += 1
+            elif re.search(r"/(analytics|telemetry|beacon|metrics)(/|$)", path):
+                counts["analytics or telemetry"] += 1
+            elif entry.request.method == "GET" and self._successful(entry):
+                starts[entry.request.url].append(entry.started_date_time)
+        for times in starts.values():
+            if len(times) < self.POLL_MIN_SAMPLES:
+                continue
+            times.sort()
+            gaps = [(b - a).total_seconds() for a, b in pairwise(times)]
+            typical = statistics.median(gaps)
+            if typical >= self.POLL_MIN_INTERVAL and all(
+                abs(g - typical) <= typical * self.POLL_TOLERANCE for g in gaps
+            ):
+                counts["periodic polling"] += len(times)
+        return dict(counts)
+
+    NEAR_TIMEOUT_RATIO = 0.9
+
+    def _near_timeouts(self, report: HarAnalysisReport, measured: list[HarEntry]) -> None:
+        successes: dict[str, list[HarEntry]] = defaultdict(list)
+        for entry in measured:
+            if self._successful(entry):
+                successes[f"{entry.request.method} {self.endpoint_key(entry.request.url)}"].append(
+                    entry
+                )
+        for cluster in report.timeout_clusters:
+            cluster.near_success_count = sum(
+                cluster.median_ms * self.NEAR_TIMEOUT_RATIO
+                <= (
+                    entry.timings.wait
+                    if cluster.basis == self.CLUSTER_BASIS_WAIT
+                    else request_active_ms(entry)
+                )
+                <= cluster.median_ms
+                for key in cluster.endpoints
+                for entry in successes[key]
+            )
+
+    NODE_MIN_SAMPLES = 5
+    DIAGNOSTIC_MIN_DELTA = 500
+    MAD_MULTIPLIER = 6
+
+    def _diagnostic_findings(self, measured: list[HarEntry]) -> list[KeyFinding]:
+        waits: dict[str, list[float]] = defaultdict(list)
+        nodes: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for entry in measured:
+            if not self._successful(entry) or entry.timings.wait < 0:
+                continue
+            key = f"{entry.request.method} {self.endpoint_key(entry.request.url)}"
+            waits[key].append(entry.timings.wait)
+            hint = self.backend_node(entry)
+            if hint and "request" not in hint[1] and not self.backend_node_is_ambiguous(entry):
+                nodes[key, hint[1]][hint[0]].append(entry.timings.wait)
+        findings: list[tuple[float, KeyFinding]] = []
+        for key, samples in waits.items():
+            if len(samples) < self.STANDS_OUT_MIN_SAMPLES:
+                continue
+            median = statistics.median(samples)
+            mad = statistics.median(abs(sample - median) for sample in samples)
+            limit = median + max(self.DIAGNOSTIC_MIN_DELTA, self.MAD_MULTIPLIER * mad, median)
+            outliers = [value for value in samples if value > limit]
+            if outliers:
+                findings.append(
+                    (
+                        max(outliers) - median,
+                        KeyFinding(
+                            category="wait_outlier",
+                            severity=IssueSeverity.MEDIUM,
+                            summary=(
+                                f"{key} · {len(outliers)}/{len(samples)} network 2xx waits above "
+                                f"{format_duration_ms(limit)}, max "
+                                f"{format_duration_ms(max(outliers))}, "
+                                f"median {format_duration_ms(median)}, MAD "
+                                f"{format_duration_ms(mad)}"
+                            ),
+                            interpretation="Unusually long waits within this endpoint template.",
+                            recommendation=(
+                                "Compare inputs, route, Server-Timing and application logs "
+                                "for these requests."
+                            ),
+                        ),
+                    )
+                )
+        for (key, source), groups in nodes.items():
+            eligible = sorted(
+                (statistics.median(values), node, len(values))
+                for node, values in groups.items()
+                if len(values) >= self.NODE_MIN_SAMPLES
+            )
+            if not eligible:
+                continue
+            baseline, first, first_count = eligible[0]
+            slow, last, last_count = eligible[-1]
+            if slow - baseline > max(self.DIAGNOSTIC_MIN_DELTA, baseline):
+                findings.append(
+                    (
+                        slow - baseline,
+                        KeyFinding(
+                            category="route_difference",
+                            severity=IssueSeverity.MEDIUM,
+                            summary=(
+                                f"{key} · median 2xx wait by {source}: {last} "
+                                f"{format_duration_ms(slow)} (n={last_count}) vs {first} "
+                                f"{format_duration_ms(baseline)} (n={first_count})"
+                            ),
+                            interpretation=(
+                                "Routing hints correlate with delay. Workload and caches "
+                                "may differ."
+                            ),
+                            recommendation=(
+                                "Confirm actual responders and comparable inputs in access logs."
+                            ),
+                        ),
+                    )
+                )
+        return [finding for _, finding in sorted(findings, key=lambda item: -item[0])[:10]]
 
     UNREACHED_MIN_SITES = 2
     UNREACHED_HOSTS_LISTED = 20
@@ -2801,7 +3189,7 @@ class HarAnalyzer:
     def _elapsed_breakdown(self, entries: list[HarEntry]) -> ElapsedBreakdown | None:
         """Sweep the clock once, noting which endpoints had a request open."""
         timed = [e for e in entries if entry_end_time(e) > e.started_date_time]
-        if not timed:
+        if not timed and not any(e.time < 0 for e in entries):
             return None
         start = min(e.started_date_time for e in entries)
         end = max(entry_end_time(e) for e in entries)
@@ -2827,14 +3215,22 @@ class HarAnalyzer:
         alone: dict[tuple[str, str, str], float] = defaultdict(float)
         active: dict[tuple[str, str, str], int] = {}
         opened: dict[tuple[str, str, str], datetime] = {}
-        busy_ms = 0.0
+        uncertain = min((e.started_date_time for e in entries if e.time < 0), default=end)
+        busy_ms = idle_ms = concurrent_ms = 0.0
+        open_requests = 0
         previous = start
         for moment, step, key in events:
+            certain_ms = max((min(moment, uncertain) - previous).total_seconds() * 1000, 0)
             if active:
                 passed = (moment - previous).total_seconds() * 1000
                 busy_ms += passed
                 if len(active) == 1:
-                    alone[next(iter(active))] += passed
+                    alone[next(iter(active))] += certain_ms
+                if open_requests > 1:
+                    concurrent_ms += passed
+            else:
+                idle_ms += certain_ms
+            open_requests += step
             previous = moment
             open_count = active.get(key, 0) + step
             if open_count and key not in active:
@@ -2844,11 +3240,14 @@ class HarAnalyzer:
             else:
                 del active[key]
                 in_flight[key] += (moment - opened[key]).total_seconds() * 1000
+        idle_ms += max((uncertain - previous).total_seconds() * 1000, 0)
         capture_ms = (end - start).total_seconds() * 1000
         return ElapsedBreakdown(
             capture_ms=capture_ms,
             in_flight_ms=busy_ms,
-            idle_ms=max(capture_ms - busy_ms, 0.0),
+            idle_ms=idle_ms,
+            concurrent_ms=concurrent_ms,
+            indeterminate_ms=max(round(capture_ms - busy_ms - idle_ms, 3), 0),
             endpoints=sorted(
                 (
                     EndpointElapsed(
@@ -2890,6 +3289,12 @@ class HarAnalyzer:
             for entry in sorted(requests, key=lambda e: (e.started_date_time, e.entry_index)):
                 follows = (
                     attempts
+                    and (
+                        self.is_problem(entry)
+                        or (self.is_latency_sample(entry) and self._successful(entry))
+                    )
+                    and attempts[-1].time >= 0
+                    and entry.time >= 0
                     and self._is_retryable(attempts[-1])
                     and timedelta(0)
                     <= entry.started_date_time - entry_end_time(attempts[-1])
@@ -2929,8 +3334,7 @@ class HarAnalyzer:
                 outcomes=[classify_network_error(a) or str(a.response.status) for a in attempts],
                 start_time=first.started_date_time,
                 elapsed_ms=(entry_end_time(last) - first.started_date_time).total_seconds() * 1000,
-                is_recovered=self.outcome(last)
-                in (RequestOutcome.SUCCESS, RequestOutcome.EXPECTED),
+                is_recovered=self.is_latency_sample(last) and self._successful(last),
                 suspected_timeout_ms=min(durations) if stopped_by_timer else None,
             )
         ]
@@ -3044,7 +3448,11 @@ class HarAnalyzer:
         chosen = failed[: self.LOG_CORRELATION_LIMIT]
         chosen_ids = {id(e) for e in chosen}
         slowest = sorted(
-            (e for e in entries if e.time > self.settings.slow_endpoint_ms),
+            (
+                e
+                for e in entries
+                if e.time > self.settings.limits(self.path_template(e.request.url))[0]
+            ),
             key=lambda e: (-e.time, e.started_date_time),
         )
         for entry in slowest:
@@ -3133,7 +3541,7 @@ class HarAnalyzer:
             new_connection_times = sorted(
                 e.timings.connect_excluding_ssl
                 for e in measured
-                if e.timings.connect_excluding_ssl > 0
+                if e.http_version != "HTTP/3" and e.timings.connect_excluding_ssl > 0
             )
             domain_analyses.append(
                 DomainAnalysis(
@@ -3248,6 +3656,12 @@ class HarAnalyzer:
                     break
 
             measured = [r for r in reqs if self.is_latency_sample(r)]
+            served = [
+                r
+                for r in measured
+                if r.timings.wait >= 0 and r.response.status < self.HTTP_STATUS_SERVER_ERROR_MIN
+            ]
+            successful = [r for r in measured if self._successful(r)]
             server_timing_values: dict[str, list[float]] = defaultdict(list)
             for req in measured:
                 for metric, value_ms in parse_server_timings(req.response.headers).items():
@@ -3289,14 +3703,21 @@ class HarAnalyzer:
                         metric: self._compute_timing_stats(values)
                         for metric, values in sorted(server_timing_values.items())
                     },
-                    served_wait_timings=self._compute_timing_stats(
-                        [
-                            r.timings.wait
-                            for r in measured
-                            if r.timings.wait >= 0
-                            and r.response.status < self.HTTP_STATUS_SERVER_ERROR_MIN
-                        ]
+                    failed_urls={
+                        r.request.url.split("#", 1)[0] for r in reqs if self.is_problem(r)
+                    },
+                    successful_urls={r.request.url.split("#", 1)[0] for r in successful},
+                    network_success_count=len(successful),
+                    local_count=sum(self.is_served_locally(r) for r in reqs),
+                    successful_wait_timings=stats([r.timings.wait for r in successful]),
+                    served_wait_timings=stats([r.timings.wait for r in served]),
+                    served_total_timings=stats([r.time for r in served]),
+                    served_network_timings=stats(
+                        [v for r in served if (v := self._network_total(r)) is not None]
                     ),
+                    served_receive_ms=sum(max(r.timings.receive, 0) for r in served),
+                    served_queue_ms=sum(max(r.timings.blocked, 0) for r in served),
+                    served_send_ms=sum(max(r.timings.send, 0) for r in served),
                 )
             )
 
@@ -3585,20 +4006,21 @@ class HarAnalyzer:
         for endpoint in endpoints:
             waits = endpoint.served_wait_timings
             value = tail_value(waits)
-            if waits.count == 0 or value <= self.settings.slow_endpoint_ms:
+            severity = self.settings.wait_severity(endpoint.url_pattern, value)
+            if waits.count == 0 or severity is None:
                 continue
             label = tail_label(waits)
             issues.append(
                 DetectedIssue(
                     issue_type=IssueType.SLOW_ENDPOINT,
-                    severity=IssueSeverity.HIGH,
+                    severity=severity,
                     url=endpoint.url_pattern,
                     message=(
                         f"Slow endpoint: wait {label}={format_duration_ms(value)} "
                         f"(wait p50={format_duration_ms(known_ms(waits.p50))}, n={waits.count} "
                         "non-5xx responses; "
-                        f"total incl. browser queueing {tail_label(endpoint.timings)}="
-                        f"{format_duration_ms(tail_value(endpoint.timings))})"
+                        f"total incl. browser queueing {tail_label(endpoint.served_total_timings)}="
+                        f"{format_duration_ms(tail_value(endpoint.served_total_timings))})"
                     ),
                     duration_ms=value,
                     timestamp=endpoint.last_seen,
@@ -3692,6 +4114,7 @@ class HarAnalyzer:
                     candidate is not entry
                     and id(candidate) not in targeted
                     and positions[id(candidate)] > positions[id(entry)]
+                    and candidate.pageref == entry.pageref
                 ):
                     next_of[id(entry)] = candidate
                     targeted.add(id(candidate))
@@ -3722,7 +4145,6 @@ class HarAnalyzer:
                 chain.append(current)
                 if current.request.url in seen_urls:
                     is_loop = True
-                    break
                 seen_urls.add(current.request.url)
             if current.response.status in self.REDIRECT_STATUSES and current.response.redirect_url:
                 target = urljoin(current.request.url, current.response.redirect_url).split("#", 1)[
@@ -3730,6 +4152,8 @@ class HarAnalyzer:
                 ]
                 is_loop = is_loop or target in seen_urls
 
+            confirmed = classify_network_error(current) == "too_many_redirects"
+            is_loop = confirmed or (is_loop and current.response.status in self.REDIRECT_STATUSES)
             redirect_hops = [e for e in chain if e.response.status in self.REDIRECT_STATUSES]
             all_hops_expected = all(self.is_expected(e) for e in redirect_hops)
             if not is_loop and (
@@ -3739,11 +4163,20 @@ class HarAnalyzer:
 
             chain_ms = (entry_end_time(chain[-1]) - start.started_date_time).total_seconds() * 1000
             issue_type = IssueType.REDIRECT_LOOP if is_loop else IssueType.REDIRECT_CHAIN
-            kind = "Redirect loop" if is_loop else "Redirect chain"
+            kind = (
+                ("Confirmed redirect failure" if confirmed else "Suspected redirect loop")
+                if is_loop
+                else "Redirect chain"
+            )
             issues.append(
                 DetectedIssue(
                     issue_type=issue_type,
-                    severity=IssueSeverity.HIGH if is_loop else IssueSeverity.LOW,
+                    severity=IssueSeverity.HIGH
+                    if is_loop
+                    and (confirmed or len(redirect_hops) >= self.settings.redirect_chain_min_hops)
+                    else IssueSeverity.MEDIUM
+                    if is_loop
+                    else IssueSeverity.LOW,
                     url=start.request.url,
                     message=(
                         f"{kind}: {len(redirect_hops)} hop(s) over {format_duration_ms(chain_ms)}"
@@ -3752,6 +4185,7 @@ class HarAnalyzer:
                     timestamp=start.started_date_time,
                     details={
                         "method": start.request.method,
+                        "confirmed": confirmed,
                         "hops": len(redirect_hops),
                         "chain": [f"{e.response.status} {e.request.url}" for e in chain],
                     },
@@ -3773,7 +4207,11 @@ class HarAnalyzer:
         """
         populations: dict[tuple[str, str, str], list[HarEntry]] = defaultdict(list)
         for entry in entries:
-            if self._cluster_duration_ms(entry) <= 0 or self.is_expected(entry):
+            if (
+                self._cluster_duration_ms(entry) <= 0
+                or self.is_expected(entry)
+                or self.is_served_locally(entry)
+            ):
                 continue
             if (
                 entry.response.status != 0
@@ -4043,15 +4481,9 @@ class HarAnalyzer:
                     content_type.lower().startswith(FORM_URLENCODED)
                     and body_bytes > TOMCAT_MAX_POST_SIZE_BYTES
                 ):
-                    note = (
-                        "form body over Tomcat's default maxPostSize (2 MiB), which "
-                        "applies when the connector parses the body into parameters"
-                    )
+                    note = "form body over 2 MiB. Check the configured form parsing limit"
                 elif entry.response.status == HTTP_STATUS_PAYLOAD_TOO_LARGE:
-                    note = (
-                        "rejected with 413: compare with nginx client_max_body_size "
-                        "(default 1m) or httpd LimitRequestBody"
-                    )
+                    note = "rejected with 413: compare body limits at the proxy and application"
                 large_bodies.append(
                     LargeRequestBody(
                         url=entry.request.url,
@@ -4127,18 +4559,18 @@ class HarAnalyzer:
             "and application logs before identifying the failing tier"
         ),
         502: (
-            "a gateway reports an invalid or missing upstream response. In httpd "
-            "mod_proxy_http, an upstream status-line read failure can produce 502, "
+            "a gateway reports an invalid or missing upstream response. For example, "
+            "an upstream status-line read failure can produce 502, "
             "including on timeout. Check the proxy error log for the actual failure."
         ),
         503: (
             "the responding server was temporarily unable to handle the request. Check "
-            "Retry-After, proxy worker state, and application logs. If Tomcat saturation "
+            "Retry-After, proxy worker state, and application logs. If saturation "
             "is suspected, check executor utilization and connector connection counts."
         ),
         504: (
             "a proxy stopped waiting for the backend; compare the wait with the proxy's "
-            "read timeout (nginx proxy_read_timeout, load balancer idle timeout). These "
+            "read timeout or load balancer idle timeout. Inactivity "
             "timers measure time without data from the backend, not total request time"
         ),
     }
@@ -4373,8 +4805,7 @@ class HarAnalyzer:
         The gap before a request is measured from the latest end time (start + time) of
         all earlier requests, so time spent waiting on a long request is not reported as
         idle. A request of unknown duration may still have been running, so a gap that
-        follows one is not judged (and is counted) until a later request with a known
-        end time overtakes it.
+        follows one is not judged (and is counted) through the end of the capture.
         """
         if len(entries) < self.MIN_ENTRIES_FOR_GAP_ANALYSIS:
             return [], 0
@@ -4409,7 +4840,6 @@ class HarAnalyzer:
             if curr_end > latest_end:
                 latest_end = curr_end
                 latest_finishing_entry = curr_entry
-                end_is_unknown = curr_entry.time < 0
 
         return sorted(gaps, key=lambda x: -x.gap_duration_ms)[:limit], unknown_count
 
@@ -4959,21 +5389,19 @@ class HarAnalyzer:
         ),
         "connection_refused": (
             "Nothing accepted the connection: check that the listener (load balancer, web "
-            "server or Tomcat connector) was running and the port open at these times"
+            "server or application listener) was running and the port open at these times"
         ),
         "connection_reset": (
             "The connection was dropped: read the proxy's error log at these times, check "
-            "whether the JVM restarted or crashed (hs_err_pid*.log, OutOfMemoryError in "
-            "catalina.out) and any idle timeout on the load balancer"
+            "whether the service restarted and verify load balancer idle timeouts"
         ),
         "empty_response": (
-            "The connection closed with no response: read the proxy's error log at these "
-            "times (httpd logs AH01102 when its backend read fails) and check whether the "
-            "JVM restarted or crashed"
+            "The connection closed with no response. Check proxy upstream read errors "
+            "and application restarts."
         ),
         "truncated_response": (
-            "The response was cut off part-way: read the proxy's error log at these times "
-            "and catalina.out for an exception thrown while the response was being written"
+            "The response was cut off part-way. Check proxy and application logs for "
+            "errors writing the response."
         ),
         "timed_out": (
             "The browser reported a timeout. Use the recorded phases and browser-facing "
@@ -4996,10 +5424,7 @@ class HarAnalyzer:
         ),
     }
     _STATUS_WHERE_TO_LOOK: dict[int, str] = {  # noqa: RUF012 - read-only lookup table
-        400: (
-            "For 400: check which tier rejected the request. If Tomcat rejected it at "
-            'the connector, look for "Error parsing HTTP request header" in its logs.'
-        ),
+        400: ("For 400: check which tier rejected the request and verify request header parsing."),
         401: (
             "For 401: check the authentication service's log for this user and time, and "
             "whether the session or token had expired"
@@ -5022,10 +5447,8 @@ class HarAnalyzer:
             "application produced the error, look for an exception at that time."
         ),
         502: (
-            "For 502: check whether the backend JVM restarted or was unreachable at these "
-            "times, and compare the backend's keep-alive timeout (Tomcat keepAliveTimeout, "
-            "which defaults to connectionTimeout) with how long the proxy reuses idle "
-            "backend connections (httpd ProxyPass ttl)"
+            "For 502: check upstream reachability and service restarts. Compare the "
+            "backend keep-alive timeout with how long the proxy reuses idle connections."
         ),
         503: (
             "For 503: check balancer member state at these times (a worker in error state "
@@ -5066,7 +5489,7 @@ class HarAnalyzer:
         if "httpd" in body_responders:
             tips.append(
                 "The body resembles an Apache httpd error page. Check httpd's error log "
-                "for an upstream failure, then check the Tomcat access log for the request."
+                "for an upstream failure, then check the application log for the request."
             )
         if "nginx" in body_responders:
             tips.append(
@@ -5106,7 +5529,7 @@ class HarAnalyzer:
         if has_cluster and signature in ("502", "504"):
             tips.append(
                 "Compare the duration cluster with upstream timing in the proxy log. "
-                "Confirm the timer, failure reason and affected hop before investigating Tomcat."
+                "Confirm the timer, failure reason and affected hop in the logs."
             )
         return tips
 
@@ -5159,7 +5582,12 @@ class HarAnalyzer:
 
         for entry in entries:
             body_size = decoded_body_bytes(entry)
-            if body_size <= 0 or self.is_served_locally(entry):
+            if (
+                body_size <= 0
+                or self.is_served_locally(entry)
+                or self.is_cache_source_unknown(entry)
+                or classify_network_error(entry) is not None
+            ):
                 continue
             total_analyzed += 1
             encoding = content_encoding(entry)
@@ -5190,6 +5618,33 @@ class HarAnalyzer:
     # Cache Analysis
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _repeat_body_bytes(ordered: list[HarEntry]) -> int:
+        """Conservative candidates only. Concurrent requests may precede cache storage."""
+        validators = {response_header(e, "etag") for e in ordered}
+        if (
+            len(validators) != 1
+            or not all(validators)
+            or any(response_header(e, "vary") for e in ordered)
+        ):
+            return 0
+        first = ordered[0]
+        if first.time < 0:
+            return 0
+        for entry in ordered:
+            controls = ",".join(
+                header.value
+                for header in (*entry.request.headers, *entry.response.headers)
+                if header.name.lower() in {"cache-control", "pragma"}
+            )
+            if re.search(r"no-cache|no-store|max-age\s*=\s*0\b", controls, re.I):
+                return 0
+        return sum(
+            max(e.response.body_size, 0)
+            for e in ordered[1:]
+            if e.started_date_time >= entry_end_time(first)
+        )
+
     def _analyze_caching(self, entries: list[HarEntry]) -> CacheAnalysis | None:
         """Analyze caching of GET requests answered 200 or 304.
 
@@ -5208,6 +5663,7 @@ class HarAnalyzer:
         network_download_count = 0
         unknown_cache_count = 0
         missing_cache_control_count = 0
+        possible_savings = static_count = static_bytes = 0
         repeated_downloads: list[dict[str, Any]] = []
 
         for url, url_entries in by_url.items():
@@ -5232,7 +5688,8 @@ class HarAnalyzer:
             network_download_count += len(network_200s)
 
             cache_controls = [
-                (response_header(e, "cache-control") or "").lower() for e in network_200s
+                ",".join(_header_values(e.response.headers, "cache-control")).lower()
+                for e in network_200s
             ]
             forbids_storing = any("no-store" in value for value in cache_controls)
             if (
@@ -5241,6 +5698,11 @@ class HarAnalyzer:
                 and not browser_hits
                 and not forbids_storing
             ):
+                if _is_static_url(url):
+                    static_count += 1
+                    ordered = sorted(network_200s, key=lambda e: e.started_date_time)
+                    static_bytes += sum(max(self.wire_bytes(e), 0) for e in ordered)
+                    possible_savings += self._repeat_body_bytes(ordered)
                 repeated_downloads.append(
                     {
                         "url": url,
@@ -5263,6 +5725,10 @@ class HarAnalyzer:
             network_download_count=network_download_count,
             unknown_cache_count=unknown_cache_count,
             repeated_download_request_count=sum(r["count"] for r in repeated_downloads),
+            possible_savings_bytes=possible_savings,
+            static_repeat_count=static_count,
+            static_repeat_bytes=static_bytes,
+            repeated_url_count=len(repeated_downloads),
             repeated_downloads=repeated_downloads[:20],
             missing_cache_control_count=missing_cache_control_count,
             served_without_download_ratio=(
@@ -5416,7 +5882,7 @@ class HarAnalyzer:
                         f"requests to {host.domain} opened a new connection{close_note}"
                     ),
                     recommendation=(
-                        "Connections are not being kept alive; check KeepAlive on the web "
+                        "Check parallel demand, connection reuse on the web "
                         "server, keep-alive timeouts and request limits on each proxy hop"
                     ),
                 )
@@ -5508,16 +5974,18 @@ class HarAnalyzer:
             findings.append(
                 KeyFinding(
                     category="timeout_cluster",
+                    confidence="medium" if is_strong else "low",
                     severity=IssueSeverity.HIGH if is_strong else IssueSeverity.MEDIUM,
                     summary=(
                         f"{cluster.request_count} requests had similar durations "
                         f"({cluster.basis}): {format_duration_ms(cluster.min_ms)} to "
                         f"{format_duration_ms(cluster.max_ms)} ({statuses}); {evidence}"
+                        f". {cluster.near_success_count} matching 2xx within 10% below the median"
                     ),
                     recommendation=(
                         comparison + " Check upstream timing and error logs. Browser wait and "
                         "elapsed duration have different boundaries from a proxy read timer "
-                        "or a Tomcat Servlet async timeout."
+                        "or an application timer."
                     ),
                 )
             )
@@ -5612,7 +6080,7 @@ class HarAnalyzer:
                     f"({longest.request_count} request(s){failed})"
                 ),
                 recommendation=(
-                    "If the page needed it, making it faster shortens the wait directly. "
+                    "If the page needed it, check the dependency in a browser trace. "
                     "Background polling can look the same"
                 ),
             )
@@ -5716,11 +6184,9 @@ class HarAnalyzer:
                     ),
                     recommendation=(
                         "Responses arriving together suggest a shared delay. Possible causes "
-                        "include a JVM-wide pause "
-                        "(garbage collection or another safepoint), a shared lock or "
-                        "exhausted pool that released, or a stalled proxy. Check the GC log "
-                        "and thread dumps for the window in the Host-wide Stalls table; the "
-                        "capture cannot tell these apart." + one_connection
+                        "include a runtime pause (such as garbage collection), a lock or a proxy. "
+                        " HAR cannot tell these apart. Compare runtime and proxy logs."
+                        + one_connection
                     ),
                 )
             )
@@ -5902,8 +6368,8 @@ class HarAnalyzer:
                         "forms over 2 MiB that received an error"
                     ),
                     recommendation=(
-                        "If Tomcat parsed the form into request parameters, check the effective "
-                        "Connector maxPostSize and the application logs. The HTTP error alone "
+                        "Check the effective form parsing limit and application logs. "
+                        "The HTTP error alone "
                         "does not identify a parameter parsing failure."
                     ),
                 )
@@ -5976,31 +6442,57 @@ class HarAnalyzer:
     STANDS_OUT_MIN_SAMPLES = 10
 
     def _slowest_server_time_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
-        candidates = [
-            e
-            for e in report.endpoints
-            if e.served_wait_timings.count and not _is_static_url(e.url_pattern)
-        ]
+        candidates = [e for e in report.endpoints if e.served_wait_timings.count]
         if not candidates:
             return []
-        slowest = max(
-            candidates, key=lambda e: (tail_value(e.served_wait_timings), e.url_pattern, e.method)
-        )
+        overall = candidates[0]
+        findings = [self._wait_finding(report, overall, "Slowest wait", "slowest_server_time")]
+        leaders: dict[bool, EndpointStats] = {}
+        for static, label in ((True, "static"), (False, "non-static")):
+            group = next((e for e in candidates if _is_static_url(e.url_pattern) == static), None)
+            if group and group is not overall:
+                leaders[static] = group
+                findings.append(
+                    self._wait_finding(report, group, f"Slowest {label} wait", "resource_wait")
+                )
+        if self.settings.wait_overrides or self.settings.profile != "compatibility":
+            others = [
+                e
+                for e in candidates
+                if e is not overall
+                and self.settings.wait_severity(e.url_pattern, tail_value(e.served_wait_timings))
+                and e is not leaders.get(_is_static_url(e.url_pattern))
+            ]
+            others.sort(
+                key=lambda e: list(IssueSeverity).index(
+                    self.settings.wait_severity(e.url_pattern, tail_value(e.served_wait_timings))
+                    or IssueSeverity.LOW
+                )
+            )
+            findings.extend(
+                self._wait_finding(report, e, "Above threshold", "endpoint_wait")
+                for e in others[: self.FINDING_LIST_LIMIT]
+            )
+        return findings
+
+    def _wait_finding(
+        self, report: HarAnalysisReport, slowest: EndpointStats, label: str, category: str
+    ) -> KeyFinding:
         value = tail_value(slowest.served_wait_timings)
         typical = known_ms(report.ttfb_timings.p50)
-        threshold = format_duration_ms(self.settings.slow_endpoint_ms)
-        is_slow = value > self.settings.slow_endpoint_ms
+        threshold = format_duration_ms(self.settings.limits(urlsplit(slowest.url_pattern).path)[0])
+        is_slow = self.settings.wait_severity(slowest.url_pattern, value)
         stands_out = (
             report.ttfb_timings.count >= self.STANDS_OUT_MIN_SAMPLES
             and value > self.STANDS_OUT_MIN_WAIT_MS
             and value >= typical * self.STANDS_OUT_RATIO
         )
         if is_slow:
-            severity = IssueSeverity.HIGH
+            severity = is_slow
             advice = (
                 "TTFB covers network round trip, proxies and the application; compare "
-                "with TCP connect observations, then correlate proxy and "
-                "Tomcat access timings; inspect thread/dependency pools and JVM evidence "
+                "with connection setup, then correlate proxy and "
+                "application access timings. Inspect dependency timings "
                 "if server latency is confirmed"
             )
         elif stands_out:
@@ -6013,27 +6505,23 @@ class HarAnalyzer:
         else:
             severity = IssueSeverity.LOW
             advice = f"Below the {threshold} slow threshold"
-        return [
-            KeyFinding(
-                category="slowest_server_time",
-                severity=severity,
-                summary=(
-                    "Slowest wait (TTFB) among non-5xx responses: "
-                    f"{slowest.method} {urlparse(slowest.url_pattern).path} "
-                    f"{tail_label(slowest.served_wait_timings)} {format_duration_ms(value)} "
-                    f"(n={slowest.served_wait_timings.count})"
-                ),
-                recommendation=advice,
-            )
-        ]
+        parts = urlsplit(slowest.url_pattern)
+        return KeyFinding(
+            category=category,
+            severity=severity,
+            summary=(
+                f"{label} (TTFB) among non-5xx responses: "
+                f"{slowest.method} {parts.netloc}{parts.path} "
+                f"{tail_label(slowest.served_wait_timings)} {format_duration_ms(value)} "
+                f"(n={slowest.served_wait_timings.count})"
+            ),
+            recommendation=advice,
+        )
 
     def _frontend_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
         """Generic web-performance advice; reported in an informational section."""
         findings: list[KeyFinding] = []
-        if (
-            report.dns_timings.count > 0
-            and tail_value(report.dns_timings) > self.DNS_P95_THRESHOLD_MS
-        ):
+        if report.slow_dns_count > 1 and tail_value(report.dns_timings) > self.DNS_P95_THRESHOLD_MS:
             findings.append(
                 KeyFinding(
                     category="dns",
@@ -6055,14 +6543,18 @@ class HarAnalyzer:
                 if "1.1" in version
             )
             http11_pct = http11_count / report.total_requests * 100
-            if http11_pct > self.HTTP11_DOMINANCE_PCT:
+            if http11_pct > self.HTTP11_DOMINANCE_PCT and report.queued_http11_count:
                 findings.append(
                     KeyFinding(
                         category="protocol",
                         severity=IssueSeverity.MEDIUM,
-                        summary=f"{http11_pct:.0f}% of requests use HTTP/1.1",
+                        summary=(
+                            f"{http11_pct:.0f}% of requests use HTTP/1.1, "
+                            f"{report.queued_http11_count} exceeded the queue threshold"
+                        ),
                         recommendation=(
-                            "HTTP/2 would improve multiplexing and reduce connection overhead"
+                            "Check connection contention and test multiplexing with the "
+                            "same workload"
                         ),
                         frontend=True,
                     )
@@ -6080,31 +6572,28 @@ class HarAnalyzer:
                         "benefit from compression"
                     ),
                     recommendation=(
-                        "Enable compression on the tier that serves these responses. On a "
-                        "Tomcat connector compression is off by default, and where sendfile "
-                        "is in use (NIO) static files over 48 KiB are sent uncompressed "
-                        "even with it on"
+                        "Check Accept-Encoding, Content-Encoding and proxy configuration. "
+                        "Measure encoded bytes for these responses before changing compression."
                     ),
                     frontend=True,
                 )
             )
 
         cache = report.cache_analysis
-        repeated_static = [
-            r for r in (cache.repeated_downloads if cache else []) if _is_static_url(str(r["url"]))
-        ]
-        if repeated_static:
-            wasted_bytes = sum(r["total_bytes"] for r in repeated_static)
+        if cache and cache.static_repeat_count:
             findings.append(
                 KeyFinding(
                     category="caching",
                     severity=IssueSeverity.MEDIUM,
                     summary=(
-                        f"{len(repeated_static)} static URL(s) fetched repeatedly over "
-                        f"the network with no cache hit or 304 ({format_bytes(wasted_bytes)})"
+                        f"{cache.static_repeat_count} static URL(s) fetched repeatedly over "
+                        "the network with no cache hit or 304 "
+                        f"({format_bytes(cache.static_repeat_bytes)} total). "
+                        "Potential repeat body savings with stable ETags: "
+                        f"{format_bytes(cache.possible_savings_bytes)}"
                     ),
                     recommendation=(
-                        "Add Cache-Control (and validators) on the tier that serves these "
+                        "Verify freshness, validators, request cache directives and Vary for these "
                         "static resources"
                     ),
                     frontend=True,
@@ -6112,9 +6601,12 @@ class HarAnalyzer:
             )
         return findings
 
-    def _generate_key_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
+    def _generate_key_findings(
+        self, report: HarAnalysisReport, diagnostics: list[KeyFinding]
+    ) -> list[KeyFinding]:
         """Synthesize findings: backend signals first, front-end advice flagged separately."""
         findings: list[KeyFinding] = [
+            *diagnostics,
             *self._outage_findings(report),
             *self._timeout_cluster_findings(report),
             *self._server_error_findings(report),
@@ -6152,12 +6644,18 @@ class HarAnalyzer:
 
         loops = [i for i in report.issues if i.issue_type == IssueType.REDIRECT_LOOP]
         if loops:
+            confirmed_count = sum(bool(i.details["confirmed"]) for i in loops)
             findings.append(
                 KeyFinding(
                     category="redirect_loop",
-                    severity=IssueSeverity.HIGH,
-                    summary=f"{len(loops)} redirect loop(s) detected",
-                    recommendation="Check SAS Logon service URLs, cookies and proxy rewrites",
+                    severity=min((i.severity for i in loops), key=list(IssueSeverity).index),
+                    summary=(
+                        f"{len(loops)} redirect cycle(s), {confirmed_count} confirmed by "
+                        "browser errors"
+                    ),
+                    recommendation=(
+                        "Verify the final response, login return URLs, cookies and proxy rewrites"
+                    ),
                 )
             )
 
@@ -6205,6 +6703,8 @@ class HarAnalyzer:
         findings.extend(self._clock_offset_findings(report))
         findings.extend(self._frontend_findings(report))
 
+        for finding in findings:
+            self._explain(finding)
         severity_order = {sev: idx for idx, sev in enumerate(IssueSeverity)}
         priority = {cat: idx for idx, cat in enumerate(self.FINDING_CATEGORY_PRIORITY)}
         return sorted(
@@ -6215,6 +6715,44 @@ class HarAnalyzer:
                 priority.get(f.category, len(priority)),
             ),
         )
+
+    @staticmethod
+    def _explain(finding: KeyFinding) -> None:
+        if finding.interpretation:
+            return
+        if finding.category in {"server_errors", "rate_limiting", "always_rejected"}:
+            finding.confidence = "confirmed"
+            finding.interpretation = (
+                "HTTP responses establish the outcome. Check which tier sent them."
+            )
+        elif finding.category in {
+            "elapsed",
+            "bottleneck",
+            "slowest_server_time",
+            "resource_wait",
+            "browser_queueing",
+            "dns",
+        }:
+            finding.confidence = "high"
+            finding.interpretation = "Measured time alone cannot establish user impact."
+        elif finding.category in {
+            "jvm_stall",
+            "retries",
+            "session",
+            "clock_offset",
+            "protocol",
+            "unreached_external",
+        }:
+            finding.confidence = "low"
+            finding.interpretation = "Other causes can produce this pattern."
+        elif finding.category == "timeout_cluster":
+            finding.interpretation = "Timing similarity cannot identify the enforcing tier."
+        elif finding.category == "redirect_loop":
+            finding.interpretation = "An incomplete capture may end during a normal login."
+        else:
+            finding.interpretation = (
+                "Check the affected requests before generalizing beyond this capture."
+            )
 
     def _bottleneck_findings(self, report: HarAnalysisReport) -> list[KeyFinding]:
         phase_totals = {
@@ -6238,7 +6776,7 @@ class HarAnalyzer:
                 "Inspect browser queueing and concurrent requests; HAR cannot prove its cause"
             ),
             "Send": "Inspect upload size, link speed and server request-body consumption",
-            "DNS": "Consider DNS prefetching or switching DNS providers",
+            "DNS": "Check repeated lookups and resolver latency by host",
             "Connect (excl. TLS)": "Check for connection pooling issues or high network latency",
             "SSL": "Investigate TLS handshake overhead; consider session resumption",
             "TTFB": (
@@ -6252,14 +6790,19 @@ class HarAnalyzer:
         }
         # Waiting on the server side dominating is the normal state for API traffic; a
         # network phase dominating is not.
-        phase_labels = PHASE_DISPLAY_NAMES
+        phase_labels = dict(PHASE_DISPLAY_NAMES)
+        if "HTTP/3" in report.http_version_distribution:
+            phase_labels["Connect (excl. TLS)"] = "Connect (excl. TLS)"
         return [
             KeyFinding(
                 category="bottleneck",
                 severity=IssueSeverity.LOW,
                 summary=(
                     f"{phase_labels.get(dominant_phase, dominant_phase)} accounts "
-                    f"for {dominant_pct:.0f}% of summed phase time"
+                    f"for {dominant_pct:.0f}% of summed phase time "
+                    f"({format_duration_ms(phase_totals[dominant_phase])} of "
+                    f"{format_duration_ms(grand_total)}, {report.overall_timings.count} "
+                    "measured requests)"
                 ),
                 recommendation=phase_recommendations[dominant_phase],
             )
@@ -6359,7 +6902,7 @@ def format_percentiles(stats: TimingStatistics) -> str:
         return f"{' / '.join(parts)} (n={stats.count})"
     parts.append(f"max {format_duration_ms(known_ms(stats.max))}")
     needs = (
-        f"p95/p99 need n≥{MIN_SAMPLES_FOR_TAIL_PERCENTILES}"
+        f"p95 needs n≥{MIN_SAMPLES_FOR_TAIL_PERCENTILES}, p99 needs n≥{MIN_SAMPLES_FOR_P99}"
         if stats.count < MIN_SAMPLES_FOR_TAIL_PERCENTILES
         else f"p99 needs n≥{MIN_SAMPLES_FOR_P99}"
     )
@@ -6441,6 +6984,39 @@ def write_text_atomic(path: Path, text: str) -> None:
     temp_path.replace(path)
 
 
+def _opportunities(report: HarAnalysisReport) -> list[tuple[str, str, str]]:
+    """Rank observed time costs, without adding overlapping windows."""
+    costs: list[tuple[float, str, str]] = []
+    if report.elapsed:
+        costs.extend(
+            (
+                item.alone_ms,
+                "Only active endpoint",
+                f"{item.method} {item.domain}{item.endpoint}",
+            )
+            for item in report.elapsed.endpoints[:5]
+            if item.alone_ms >= HarAnalyzer.ELAPSED_MIN_ALONE_MS
+        )
+    costs.extend(
+        (chain.elapsed_ms, "Possible retries", f"{chain.method} {chain.domain}{chain.endpoint}")
+        for chain in report.retry_chains[:5]
+    )
+    costs.extend(
+        (path.active_ms, "Linked requests", f"#{path.requests[0]} → #{path.requests[-1]}")
+        for path in report.dependencies[:5]
+        if path.active_ms >= HarAnalyzer.ELAPSED_MIN_ALONE_MS
+    )
+    costs.extend(
+        (request.blocked_ms, "Browser queue", f"#{request.entry_index}")
+        for request in report.slowest_requests
+        if request.blocked_ms > report.settings.blocking_ms
+    )
+    return [
+        (name, detail, format_duration_ms(cost))
+        for cost, name, detail in sorted(costs, reverse=True)[:5]
+    ]
+
+
 ELAPSED_TABLE_MAX_ROWS = 5
 
 
@@ -6484,6 +7060,11 @@ def describe_thresholds(settings: AnalyzerSettings) -> list[str]:
         ),
         f"expected responses: {expected}",
     ]
+    if settings.profile != "compatibility":
+        lines.append(f"{settings.profile} warning/high/critical waits (ms): {settings.limits('')}")
+    lines.extend(
+        f"{path} wait limits (ms): {value}" for path, value in settings.wait_overrides.items()
+    )
     if settings.path_rules:
         lines.append(f"path rules: {', '.join(f'`{rule}`' for rule in settings.path_rules)}")
     return lines
@@ -6561,12 +7142,17 @@ class OutputFormatter:
                 f"[dim]Times in tables are on {single_date[0]} (UTC offset {single_date[1]}), "
                 "browser clock.[/dim]"
             )
+        console.print(rich_escape(self._conclusion(report).replace("**", "")))
         backend_findings = [f for f in report.key_findings if not f.frontend]
         if backend_findings:
             self._print_findings_panel(backend_findings, "Key Findings", "yellow")
             console.print()
 
-        for section in (self._incident_section(report), self._elapsed_section(report)):
+        for section in (
+            self._incident_section(report),
+            self._elapsed_section(report),
+            *self._impact_sections(report),
+        ):
             if section:
                 self._print_section(section)
                 console.print()
@@ -6703,6 +7289,89 @@ class OutputFormatter:
     # Evidence sections shared by terminal and Markdown
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def evidence_lines(report: HarAnalysisReport) -> list[str]:
+        """Compact measurements shared by the text and graphical reports."""
+        lines: list[str] = []
+        elapsed = report.elapsed
+        if elapsed:
+            lines.append(
+                f"Known activity {format_duration_ms(elapsed.in_flight_ms)} "
+                f"(including {format_duration_ms(elapsed.concurrent_ms)} concurrent), "
+                f"confirmed idle {format_duration_ms(elapsed.idle_ms)}, "
+                f"indeterminate {format_duration_ms(elapsed.indeterminate_ms)}."
+            )
+        for label, stats in (
+            ("Network 2xx", report.successful_timings),
+            ("Measured failures", report.failed_timings),
+        ):
+            if stats.count:
+                maximum = (
+                    f", maximum {format_duration_ms(known_ms(stats.max))}"
+                    if stats.count >= MIN_SAMPLES_FOR_P99
+                    else ""
+                )
+                lines.append(f"{label} · {format_percentiles(stats)}{maximum}.")
+        if report.background_candidates:
+            lines.append(
+                "Possible background activity (included): "
+                + ", ".join(
+                    f"{kind} {count}"
+                    for kind, count in sorted(report.background_candidates.items())
+                )
+            )
+        if report.dependencies:
+            lines.append(
+                "Linked HAR requests by observed span. Gaps may include user activity. "
+                "Verify rendering impact in a browser trace."
+            )
+        for path in report.dependencies[:5]:
+            route = " → ".join(f"#{index}" for index in path.requests[:10])
+            if len(path.requests) > HarAnalyzer.SLOWEST_REQUESTS_LIMIT:
+                route += " …"
+            lines.append(
+                f"{route} ({', '.join(sorted(set(path.links)))}) · "
+                f"{format_duration_ms(path.span_ms)} span, "
+                f"{format_duration_ms(path.active_ms)} active."
+            )
+        transfer = report.transfer_evidence
+        for label, size, count in (
+            ("Recorded transfer", transfer.recorded_bytes, transfer.recorded_count),
+            ("Headers plus body", transfer.reconstructed_bytes, transfer.reconstructed_count),
+            ("Body only lower bound", transfer.body_only_bytes, report.transfer_body_only_count),
+            ("Response headers", transfer.headers_bytes, transfer.headers_count),
+            ("Encoded body", transfer.encoded_bytes, transfer.encoded_count),
+            ("Decoded body", transfer.decoded_bytes, transfer.decoded_count),
+        ):
+            if count:
+                lines.append(f"{label} · {format_bytes(size)} (n={count}).")
+        return lines
+
+    def _impact_sections(self, report: HarAnalysisReport) -> list[ReportSection]:
+        sections: list[ReportSection] = []
+        if rows := report.investigations:
+            sections.append(
+                ReportSection(
+                    title="Investigate by observed duration",
+                    note="Intervals can overlap. Verify dependencies before estimating savings.",
+                    headers=("Observation", "Request", "Duration"),
+                    rows=rows,
+                )
+            )
+        if evidence := self.evidence_lines(report):
+            sections.append(
+                ReportSection(
+                    title="Coverage and activity",
+                    note=(
+                        "Byte components have independent coverage. Do not add them to "
+                        "transfer totals."
+                    ),
+                    headers=("Observed in this capture",),
+                    rows=[(line,) for line in evidence],
+                )
+            )
+        return sections
+
     def _elapsed_section(self, report: HarAnalysisReport) -> ReportSection | None:
         elapsed = report.elapsed
         if elapsed is None:
@@ -6762,7 +7431,7 @@ class OutputFormatter:
                 "Total",
                 "Queued",
                 "DNS",
-                "TCP connect",
+                "Connect excl. TLS",
                 "TLS",
                 "Send",
                 "Wait",
@@ -6915,9 +7584,8 @@ class OutputFormatter:
             note=(
                 "Use correlation IDs first. Times are browser-side estimates based on "
                 "recorded phases. The browser-facing status can differ from the upstream "
-                "status. Wait and Total in ms. Tomcat can log request begin/end and %F "
-                "for response commit. httpd %D is in microseconds; Tomcat %D is in "
-                "milliseconds through Tomcat 9 and microseconds from Tomcat 10." + offset_note
+                "status. Wait and Total in ms. Verify log time units, clock offsets and "
+                "whether each log timestamps the request start or completion." + offset_note
             ),
             headers=(
                 "Entry",
@@ -6942,7 +7610,7 @@ class OutputFormatter:
                     title="Host-wide Stalls (requests sent apart, answered together)",
                     note=(
                         "Window = first of the requests sent → first delayed response "
-                        "(browser clock): the period to look at in GC logs and thread dumps. "
+                        "(browser clock): compare with runtime and proxy logs. "
                         "The capture cannot say what held the requests."
                     ),
                     headers=(
@@ -7342,6 +8010,15 @@ class OutputFormatter:
             "HAR alone cannot establish GC pauses, thread exhaustion or database contention."
         ]
         lines.append(self._latency_population_line(report))
+        if report.unavailable_duration_count:
+            lines.append(
+                "Unknown end times limit the observed window. Later idle and exclusive "
+                "times cannot be confirmed."
+            )
+        if "HTTP/3" in report.http_version_distribution:
+            lines.append(
+                "HTTP/3 uses QUIC. Connection setup excludes recorded TLS. TCP medians omit HTTP/3."
+            )
         if report.timing_warning_count:
             lines.append(
                 f"WARNING: timing quality warnings on {report.timing_warning_count} request(s): "
@@ -7450,7 +8127,7 @@ class OutputFormatter:
             lines.append(
                 f"[{color}][bold]\\[{label}][/bold] {rich_escape(finding.summary)}[/{color}]"
             )
-            lines.append(f"  [dim]{rich_escape(finding.recommendation)}[/dim]")
+            lines.append(f"  [dim]{rich_escape(finding.guidance)}[/dim]")
         console.print(
             Panel(
                 "\n".join(lines),
@@ -7463,7 +8140,7 @@ class OutputFormatter:
         """Generate the report: the conclusion first, then the evidence as an appendix."""
         lines: list[str] = []
         lines.extend(self._md_header(har_filename, report))
-        lines.extend(self._md_conclusion(report))
+        lines.extend(["## Conclusion", "", self._conclusion(report), ""])
         lines.extend(self._md_key_findings([f for f in report.key_findings if not f.frontend]))
         incidents = self._incident_section(report)
         if incidents:
@@ -7472,6 +8149,8 @@ class OutputFormatter:
         if elapsed:
             lines.extend(self._md_section(elapsed))
         lines.extend(["---", "", "# Appendix: the evidence", ""])
+        for section in self._impact_sections(report):
+            lines.extend(self._md_section(section))
         if incidents:
             lines.extend(["## Incident Evidence and Next Steps", ""])
             lines.extend(self._md_blocks(incidents))
@@ -7531,9 +8210,8 @@ class OutputFormatter:
 
     def _md_header(self, har_filename: str, report: HarAnalysisReport) -> list[str]:
         lines = [f"# HAR Analysis Report: {har_filename}", ""]
-        # Add report creation timestamp (always in local time)
-        now = datetime.now().astimezone()
-        lines.append(f"**Report Generated:** {now.isoformat(timespec='seconds')}")
+        if report.capture_start:
+            lines.append(f"**Capture started:** {self._format_timestamp(report.capture_start)}")
         if self._timestamp_timezone_label:
             lines.append(f"**Timestamp Timezone:** {self._timestamp_timezone_label}")
         query_note = "shown (--show-query)" if self._show_query else "values redacted"
@@ -7543,16 +8221,18 @@ class OutputFormatter:
         lines.append("")
         return lines
 
-    def _md_conclusion(self, report: HarAnalysisReport) -> list[str]:
+    @staticmethod
+    def _conclusion(report: HarAnalysisReport) -> str:
         """The state of the capture in one paragraph."""
         if not report.total_requests:
-            return ["## Conclusion", "", "No requests to analyze.", ""]
+            return "No requests to analyze."
         findings = [f for f in report.key_findings if not f.frontend]
-        order = list(IssueSeverity)
-        worst = min((f.severity for f in findings), key=order.index, default=None)
+        worst = report.headline_severity
         verdict = (
             f"**{worst.value.upper()}: {len(findings)} finding(s).**"
             if worst
+            else "**Insufficient evidence.**"
+            if report.unavailable_duration_count or report.load_notes.skipped_entry_count
             else "**No problems found.**"
         )
         failed = sum(incident.failure_count for incident in report.incidents)
@@ -7568,7 +8248,7 @@ class OutputFormatter:
                 f"{tail_label(report.overall_timings)} "
                 f"{format_duration_ms(tail_value(report.overall_timings))}."
             )
-        return ["## Conclusion", "", text, ""]
+        return text
 
     def _md_basis(self, report: HarAnalysisReport) -> list[str]:
         """What the figures cover, and the limits they were judged by."""
@@ -7585,7 +8265,7 @@ class OutputFormatter:
         lines: list[str] = []
         for finding in findings:
             severity_label = finding.severity.value.upper()
-            lines.append(f"- **[{severity_label}]** {finding.summary} — *{finding.recommendation}*")
+            lines.append(f"- **[{severity_label}]** {finding.summary} — *{finding.guidance}*")
         if lines:
             lines.append("")
         return lines
@@ -7600,7 +8280,7 @@ class OutputFormatter:
             ("Overall", report.overall_timings),
             ("Queued (in the browser)", report.blocked_timings),
             ("DNS", report.dns_timings),
-            ("TCP connect", report.connect_timings),
+            ("Connect excl. TLS", report.connect_timings),
             ("TLS", report.ssl_timings),
             ("Send", report.send_timings),
             (self._ttfb_label(report), report.ttfb_timings),
@@ -7933,7 +8613,7 @@ class OutputFormatter:
         return lines
 
     def _md_top_endpoints(self, report: HarAnalysisReport) -> list[str]:
-        filtered_endpoints = report.endpoints
+        filtered_endpoints = [e for e in report.endpoints if e.served_wait_timings.count]
         if not filtered_endpoints:
             return []
         lines = [f"## {self.SLOWEST_ENDPOINTS_TITLE}", ""]
@@ -7953,9 +8633,10 @@ class OutputFormatter:
             path = urlparse(endpoint.url_pattern).path
             identity = f"{endpoint.method} {urlsplit(endpoint.url_pattern).netloc}{path}"
             lines.append(
-                f"| `{md_cell(identity)}` | {endpoint.count} | {format_tail(endpoint.timings)} | "
+                f"| `{md_cell(identity)}` | {endpoint.served_wait_timings.count} | "
+                f"{format_tail(endpoint.served_total_timings)} | "
                 f"{format_tail(endpoint.served_wait_timings)} | "
-                f"{format_tail(endpoint.network_total_timings)} | "
+                f"{format_tail(endpoint.served_network_timings)} | "
                 f"**{self._dominant_side(endpoint)}** |"
             )
             if self._is_templated(endpoint):
@@ -7976,21 +8657,22 @@ class OutputFormatter:
     DOMINANT_SIDE_NOTE = (
         "Most time in: wait = time to first byte (network round trip + proxies + "
         "application); receive = body transfer or a response streamed as it is produced; "
-        "network = DNS + connect + TLS. Compared on summed time for the endpoint."
+        "network = DNS + connect + TLS. Count = measured non-5xx waits. Net includes "
+        "receive where recorded."
     )
 
     @staticmethod
     def _dominant_side(endpoint: EndpointStats) -> str:
         """Where the endpoint's summed time went: ``wait``, ``receive``, ``network``, ``-``."""
-        wait_total = endpoint.ttfb_timings.total_duration_ms
-        network_total = endpoint.network_total_timings.total_duration_ms
-        if wait_total <= 0 and network_total <= 0:
-            return "-"
-        if wait_total >= network_total:
-            return "wait"
-        if endpoint.receive_timings.total_duration_ms * 2 >= network_total:
-            return "receive"
-        return "network"
+        phases = {
+            "wait": endpoint.served_wait_timings.total_duration_ms,
+            "receive": endpoint.served_receive_ms,
+            "network": endpoint.served_network_timings.total_duration_ms
+            - endpoint.served_receive_ms,
+            "queued": endpoint.served_queue_ms,
+            "send": endpoint.served_send_ms,
+        }
+        return max(phases, key=lambda key: phases[key]) if any(phases.values()) else "-"
 
     def _extract_hostnames(self, report: HarAnalysisReport) -> list[str]:
         hostnames: set[str] = set()
@@ -8331,7 +9013,7 @@ class OutputFormatter:
         console.print(tree)
 
     def _print_top_endpoints(self, report: HarAnalysisReport) -> None:
-        filtered = report.endpoints
+        filtered = [e for e in report.endpoints if e.served_wait_timings.count]
         if not filtered:
             return
 
@@ -8350,10 +9032,10 @@ class OutputFormatter:
             table.add_row(
                 f"{endpoint.method} {urlsplit(endpoint.url_pattern).netloc}"
                 f"{urlparse(endpoint.url_pattern).path}",
-                str(endpoint.count),
-                format_tail(endpoint.timings),
+                str(endpoint.served_wait_timings.count),
+                format_tail(endpoint.served_total_timings),
                 format_tail(endpoint.served_wait_timings),
-                format_tail(endpoint.network_total_timings),
+                format_tail(endpoint.served_network_timings),
                 self._dominant_side(endpoint),
             )
 
@@ -8443,7 +9125,7 @@ class OutputFormatter:
             f"**Downloaded over the network (200):** {cache.network_download_count:,}",
             f"**Cache/network source unknown (200):** {cache.unknown_cache_count:,}",
             f"**Repeated Network Downloads:** {cache.repeated_download_request_count:,} "
-            f"requests across {len(cache.repeated_downloads)} URL(s) fetched more than once "
+            f"requests across {cache.repeated_url_count} URL(s) fetched more than once "
             f"with no cache hit or 304",
         ]
 
@@ -8912,7 +9594,12 @@ def build_events(har: Har, analyzer: HarAnalyzer, source_file: str) -> list[dict
         status = entry.response.status
         category = classify_network_error(entry)
         outcome = analyzer.outcome(entry)
-        level = _request_event_level(entry, outcome, category, analyzer.settings.slow_endpoint_ms)
+        level = _request_event_level(
+            entry,
+            outcome,
+            category,
+            analyzer.settings.limits(analyzer.path_template(entry.request.url))[0],
+        )
 
         path_template_value = analyzer.path_template(entry.request.url)
         suffix = f" [{category}]" if category else ""
@@ -9052,6 +9739,10 @@ def _brief_lines(
         return path[: BRIEF_PATH_MAX_CHARS - 1] + "…"
 
     lines = [f"# HAR brief: {har_filename}", ""]
+    if report.headline_severity:
+        lines.append(
+            f"- Highest finding or incident severity: {report.headline_severity.value.upper()}"
+        )
     if report.capture_start and report.capture_end:
         lines.append(
             f"- Capture: {formatter.format_timestamp(report.capture_start, timespec=_MS)}"
@@ -9068,7 +9759,8 @@ def _brief_lines(
     if backend_findings:
         lines.append("## Findings")
         lines.extend(
-            f"- [{f.severity.value.upper()}] {f.summary} {f.recommendation}"
+            f"- [{f.severity.value.upper()}] {f.summary} (confidence {f.confidence}) "
+            f"{f.recommendation}"
             for f in backend_findings[:row_limit]
         )
         lines.append(
@@ -9077,6 +9769,10 @@ def _brief_lines(
         lines.append("")
 
     lines.extend(_brief_incident_lines(report, formatter, row_limit, short))
+    if report.dependencies or report.unavailable_duration_count or report.background_candidates:
+        lines.append("## Activity")
+        lines.extend(f"- {line}" for line in formatter.evidence_lines(report)[:6])
+        lines.append("")
 
     if report.timeout_clusters:
         lines.append("## Timeout clusters")
@@ -9114,7 +9810,7 @@ def _brief_lines(
             f"{_ms_or_dash(tail_value(e.served_wait_timings))} "
             f"({tail_label(e.served_wait_timings)}) | "
             f"{_ms_or_dash(known_ms(e.served_wait_timings.p50))} | "
-            f"{_ms_or_dash(tail_value(e.timings))} |"
+            f"{_ms_or_dash(tail_value(e.served_total_timings))} |"
             for e in ranked[:row_limit]
         )
         lines.append("")
@@ -9122,7 +9818,8 @@ def _brief_lines(
     if report.slowest_requests:
         lines.append("## Slowest requests (ms; - = not recorded)")
         lines.append(
-            "| Start | Request | Status | Total | Queued | DNS | TCP connect | TLS | Send | Wait "
+            "| Start | Request | Status | Total | Queued | DNS | Connect excl. TLS | TLS | "
+            "Send | Wait "
             "| Receive |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
@@ -9142,11 +9839,13 @@ def _brief_lines(
 
     settings = report.settings
     lines.append(
-        f"Thresholds: slow wait>{format_duration_ms(settings.slow_endpoint_ms)}, "
+        f"Thresholds ({settings.profile}): slow "
+        f"wait>{format_duration_ms(settings.slow_endpoint_ms)}, "
         f"idle gap>{format_duration_ms(settings.idle_gap_ms)}, "
         f"timeout cluster≥{settings.timeout_cluster_min_requests}, width "
         f"{settings.timeout_cluster_tolerance_pct:g}% of shortest, expected: "
         f"{', '.join(settings.expected_rules) or 'none'}"
+        + (f", {len(settings.wait_overrides)} path override(s)" if settings.wait_overrides else "")
     )
     return lines
 
@@ -9215,7 +9914,10 @@ def generate_json_report(report: HarAnalysisReport, har_filename: str, *, show_q
         "tool_version": __version__,
         "source_file": har_filename,
         "query_strings": "shown" if show_query else "redacted",
-        "report": _redact_json_value(report.model_dump(mode="json"), show_query=show_query),
+        "report": _redact_json_value(
+            report.model_dump(mode="json") | {"headline_severity": report.headline_severity},
+            show_query=show_query,
+        ),
     }
     return json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
@@ -9360,8 +10062,15 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
         "--path-rule",
         help="Template path segments fully matching REGEX as {NAME}: REGEX=NAME (repeatable)",
     ),
-    slow_ms: float = typer.Option(
-        _DEFAULT_SETTINGS.slow_endpoint_ms,
+    profile: str = typer.Option(
+        "compatibility", help="compatibility, interactive, enterprise, reporting or custom"
+    ),
+    wait_limits: str = typer.Option("", help="Custom wait thresholds in ms: WARNING,HIGH,CRITICAL"),
+    endpoint_wait: list[str] | None = typer.Option(  # noqa: B008
+        None, help="Override a path glob: /path*=WARNING,HIGH,CRITICAL (repeatable)"
+    ),
+    slow_ms: float | None = typer.Option(
+        None,
         "--slow-ms",
         help="Slow endpoint: tail wait (TTFB) above this many ms (p95; max when n<20)",
     ),
@@ -9419,7 +10128,10 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
     expected_rules.extend(expect or [])
     try:
         settings = AnalyzerSettings(
-            slow_endpoint_ms=slow_ms,
+            profile=profile,
+            custom_limits=wait_limits,
+            wait_overrides=dict(rule.rsplit("=", 1) for rule in endpoint_wait or []),
+            **({"slow_endpoint_ms": slow_ms} if slow_ms is not None else {}),
             duration_exceeded_ms=duration_exceeded_ms,
             large_payload_bytes=large_payload_bytes,
             blocking_ms=blocking_ms,

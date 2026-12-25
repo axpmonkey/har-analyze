@@ -16,6 +16,7 @@ from ..cli import (
     Incident,
     IssueSeverity,
     KeyFinding,
+    OutputFormatter,
     PageSummary,
     format_bytes,
     format_duration_ms,
@@ -55,7 +56,7 @@ HEALTH_TEXT = {
     DomainHealth.HEALTHY: "✓ Healthy",
 }
 HEALTH_RANK = {health: rank for rank, health in enumerate(DomainHealth)}
-BOTTLENECK_TEXT = {"wait": "waiting for server", "network": "network", "client": "browser"}
+BOTTLENECK_TEXT = {"wait": "waiting for first byte", "network": "network", "client": "browser"}
 
 
 def verdict(report: HarAnalysisReport) -> tuple[str, str]:
@@ -63,9 +64,11 @@ def verdict(report: HarAnalysisReport) -> tuple[str, str]:
     if not report.total_requests:
         return "No requests to analyze", "ok"
     findings = [finding for finding in report.key_findings if not finding.frontend]
-    if not findings:
+    worst = report.headline_severity
+    if not worst:
+        if report.unavailable_duration_count or report.load_notes.skipped_entry_count:
+            return "Insufficient evidence", "warning"
         return "✓ No problems found", "ok"
-    worst = min((finding.severity for finding in findings), key=SEVERITY_ORDER.index)
     count = len(findings)
     noun = "finding" if count == 1 else "findings"
     return f"{SEVERITY_TEXT[worst]}: {count} {noun}", STATUS_OF[worst]
@@ -79,7 +82,7 @@ def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
         return (
             f'<p><b><span style="color:{color}">{SEVERITY_TEXT[item.severity]}</span></b> '
             f"{escape(item.summary)}<br>"
-            f'<span style="color:{theme.muted_text}">Next: {escape(item.recommendation)}</span></p>'
+            f'<span style="color:{theme.muted_text}">{escape(item.guidance)}</span></p>'
         )
 
     backend = [finding(item) for item in report.key_findings if not item.frontend]
@@ -87,6 +90,11 @@ def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
     parts = ["<h3>Findings</h3>", *(backend or ["<p>Nothing stands out in this capture.</p>"])]
     if report.elapsed:
         parts += _elapsed_html(report.elapsed, theme)
+    for name, detail, duration in report.investigations:
+        parts.append(f"<p>{escape(name)} · {escape(detail)} · {escape(duration)}</p>")
+    if evidence := OutputFormatter.evidence_lines(report):
+        parts.append("<h3>Coverage and activity</h3>")
+        parts.extend(f"<p>{escape(line)}</p>" for line in evidence)
     if report.pages:
         parts += ["<h3>Page loads</h3>", _pages_html(report.pages, theme)]
     if advice:

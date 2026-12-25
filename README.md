@@ -129,10 +129,16 @@ earlier one. **Swap before and after** turns them round. The table lists every e
 newly failing, slower, fixed, faster, still failing, or in one capture only. Double-click a row to
 see its requests in the open capture, and **Export comparison** to save it.
 
-- **Slower** and **faster** mean that the median wait changed by at least 100 ms and 25%.
-- **Fixed** means that the endpoint failed before, and now answered without a failure.
-- **Few** samples means fewer than five requests on one side. Two captures always differ a little,
-  so record another pair before you rely on such a change.
+- **Slower** and **faster** require a change of at least 100 ms and 25% in the median
+  recorded wait for successful network 2xx responses. The sample counts exclude failures,
+  redirects, expected responses, local responses and missing waits.
+- **Fixed** requires measured network 2xx responses for every previously failed URL with
+  the same method, including query values, and no observed failures for the template.
+  A different ID or token can leave recovery unverified. Request bodies and users may differ.
+  Local responses and redirects have separate labels. Confirm the operation in the application.
+- An asterisk marks fewer than five measured waits on either side. Repeat the comparison.
+  Maximum, p95 and p99 occupy separate rows. A missing measurement leaves the change blank
+  or marked with a dash. Check the number of measured responses and the transfer coverage.
 
 Record both captures the same way: same browser, same steps, same cache setting.
 
@@ -145,18 +151,60 @@ Query-string values are hidden in the window and in exports because they often h
 query strings** reveals them, in exports too. The search box looks in query strings even while
 they are hidden.
 
+The toolbar offers interactive, enterprise and reporting profiles. Under **compatibility**,
 **Slow means over** sets the wait above which an endpoint counts as slow (10 s at first). Type a
 new value and press Enter to analyse the capture again; the window remembers it. The other
 thresholds are options of the [command line](#command-line). The window follows the system's light
 or dark appearance.
+
+### Reading the evidence
+
+Use the following starting points for browser wait in milliseconds. Set thresholds to match
+the workload. A value must exceed a limit to enter its severity band.
+
+| Profile | Medium | High | Critical |
+|---|---:|---:|---:|
+| compatibility | — | 10,000 or `--slow-ms` | — |
+| interactive | 500 | 2,000 | 5,000 |
+| enterprise | 1,000 | 5,000 | 10,000 |
+| reporting | 5,000 | 15,000 | 30,000 |
+
+**Activity.** Known activity counts overlapping requests once. Concurrent time is the
+subset with at least two observed requests. Confirmed idle, known activity and indeterminate
+time partition the observed window. An unknown end prevents later claims of idle or
+exclusive time. Streams are separate. Regular GETs and heartbeat or telemetry paths are
+possible background activity and stay in the totals.
+
+**Linked requests.** The report follows HAR redirects and explicit initiators, including
+the top script frame, within the same page reference. The sequential paths omit overlaps,
+ambiguous initiator URLs and unknown durations. Active time excludes gaps. A linked path
+can include background work or a user pause. Use a browser trace to check rendering and
+interaction impact. Ranked costs can overlap and should never be summed as savings.
+
+**Outliers.** With at least ten measured successful waits per endpoint, a wait must
+exceed the median by more than the largest of 500 ms, the median and six median absolute
+deviations (MAD). Route comparisons require five samples per response hint on the same
+endpoint and a median difference greater than both 500 ms and the faster median.
+A routing hint may identify a proxy. Check workload mix and actual responders.
+A near-timeout success falls between 90% and 100% of the failure cluster median on
+the same endpoint and timing basis. A timer or cause still needs independent verification.
+
+**Transfers.** Recorded transfer, reconstructed header-plus-body totals and body-only
+lower bounds are disjoint. Encoded, decoded and header observations have independent
+coverage. Repeat body savings count known body bytes after the first static download
+with a matching ETag and no observed Vary or forced revalidation. Requests starting before the first download completes are excluded. Check actual
+request directives, expiration and browser cache settings before treating this as savings.
 
 ### How findings are ranked
 
 - **Failures of the page's own site lead.** When several unrelated sites never answered, as
   happens with blocked ads and trackers, they become one Medium finding that names the hosts. They
   are still counted as failures. If the application needs one of them, treat it as an outage.
-- **Slow is judged twice.** An endpoint above the slow threshold is High. One that waits more than
-  800 ms and at least four times the capture's typical wait is Medium.
+- **Wait thresholds** apply to measured non-5xx waits. Compatibility marks waits above
+  the threshold High. A leading wait above 800 ms and at least four times the median can
+  also be Medium when the capture has at least ten waits.
+- **Confidence** describes the evidence behind a finding. Severity describes its priority.
+  Check the underlying requests before inferring a cause from a pattern.
 - **Retries are joined up.** When a request failed and was sent again until it worked, or kept
   stopping at the same length, one finding says how often and whether it points to a timeout.
 - **A long wait for one endpoint counts.** When one endpoint was the only thing in progress for at
@@ -231,6 +279,9 @@ har-analyze analyze capture.har -o report.md    # full report as Markdown
 har-analyze analyze capture.har --brief         # short Markdown summary, at most 5 KiB
 har-analyze analyze capture.har --json out.json # also write every figure as JSON
 har-analyze analyze capture.har --slow-ms 2000  # call an endpoint slow above 2 s, not 10 s
+har-analyze analyze capture.har --profile interactive
+har-analyze analyze capture.har --profile enterprise --endpoint-wait '/reports/*=5000,15000,30000'
+har-analyze analyze capture.har --profile custom --wait-limits 250,1000,3000
 har-analyze compare before.har after.har        # what changed between two captures
 ```
 
@@ -278,13 +329,16 @@ also has **Where the Elapsed Time Went**; the brief leaves it out.
 | `--expect STATUS:PATH_GLOB` | see below | Treat a response as normal, e.g. `--expect "401:/api/session"`; repeatable. `STATUS` is a code or a class like `3xx`. |
 | `--no-default-expect` | off | Drop the built-in rules `401:/SASLogon/*`, `3xx:/SASLogon/*`, `404:*/favicon.ico`. |
 | `--path-rule REGEX=NAME` | – | Group path segments that fully match REGEX as `{NAME}`; repeatable. UUIDs, numbers and long hex IDs are grouped automatically. |
+| `--profile NAME` | compatibility | Choose compatibility, interactive, enterprise, reporting or custom. |
+| `--wait-limits MS,MS,MS` | — | Required for custom. Three increasing warning, high and critical thresholds. |
+| `--endpoint-wait GLOB=MS,MS,MS` | — | Repeatable path override. First matching templated path wins. Quote wildcards. |
 | `--slow-ms MS` | 10000 | Slow endpoint: tail wait (TTFB) of non-5xx responses above this (p95; max when fewer than 20). |
 | `--duration-exceeded-ms MS` | 30000 | Flag individual requests longer than this. |
 | `--blocking-ms MS` | 5000 | Flag requests queued in the browser longer than this. |
 | `--gap-ms MS` | 1000 | Report idle periods (nothing in flight) longer than this. |
 | `--large-payload-bytes N` | 1048576 | Flag responses whose decoded body exceeds this. |
 | `--large-request-body-bytes N` | 102400 | List request bodies larger than this. |
-| `--redirect-chain-min-hops N` | 3 | Report redirect chains of at least this many hops (loops are always reported). |
+| `--redirect-chain-min-hops N` | 3 | Report redirect chains of at least this many hops. Unresolved cycles are suspects. Successful login round trips are allowed. |
 | `--timeout-cluster-min N` | 3 | Minimum failed requests with similar durations to form a timeout cluster. |
 | `--timeout-tolerance-pct P` | 2 | Maximum width of a timeout cluster, as a percentage of its shortest duration. |
 | `--config-facts FILE` | – | `config_facts.json` from `sas-casefile config`, to name timeout settings with the same length as a cluster. |
@@ -308,10 +362,10 @@ Quote rules that contain `*` so the shell does not expand them.
 | Term | Meaning |
 | --- | --- |
 | Queued | Time in the browser before the request could be sent (`blocked`). |
-| DNS, TCP connect, TLS | Name lookup, TCP connection setup, and TLS handshake. TLS is reported separately and is not counted twice. |
+| DNS, Connect excl. TLS, TLS | Name lookup, connection setup excluding recorded TLS, and handshake. HTTP/3 uses QUIC and is excluded from TCP medians. |
 | Wait (TTFB) | Time to the first response byte. It covers the network round trip, every proxy and the application; it is not server time alone. |
 | Receive | Time receiving the body, including a server that streams as it produces. |
-| Tail | p95 when there are at least 20 samples, otherwise the maximum. p99 is shown from 100 samples. |
+| Tail | p95 when there are at least 20 samples, otherwise the maximum. p99 is shown from 100 samples. JSON uses null below these thresholds. |
 | Failed | A network error, or a 4xx/5xx response that no `--expect` rule matches. |
 | Cancelled, blocked or not sent | Requests the browser itself cancelled or never sent (navigation, CSP, an extension). Informational, never failures. |
 | Served locally | Answered by the browser cache or a service worker; excluded from latency figures and transfer totals. |

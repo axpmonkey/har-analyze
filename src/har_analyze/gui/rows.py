@@ -37,7 +37,7 @@ class Phase(StrEnum):
 
     QUEUED = "Queued"
     DNS = "DNS"
-    TCP = "TCP connect"
+    TCP = "Connect excl. TLS"
     TLS = "TLS"
     SEND = "Send"
     WAIT = "Wait (TTFB)"

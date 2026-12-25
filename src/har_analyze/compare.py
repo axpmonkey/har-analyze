@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from .cli import (
+    MIN_SAMPLES_FOR_P99,
+    MIN_SAMPLES_FOR_TAIL_PERCENTILES,
     EndpointStats,
     HarAnalysisReport,
     OutputFormatter,
@@ -19,7 +21,6 @@ from .cli import (
     format_bytes,
     format_duration_ms,
     known_ms,
-    tail_value,
 )
 
 __all__ = [
@@ -46,6 +47,9 @@ class ChangeKind(StrEnum):
     NEWLY_FAILING = "newly failing"
     SLOWER = "slower"
     FIXED = "fixed"
+    LOCAL = "served locally"
+    REDIRECT = "redirected"
+    UNVERIFIED = "recovery unverified"
     FASTER = "faster"
     STILL_FAILING = "still failing"
     ONLY_AFTER = "only after"
@@ -70,7 +74,7 @@ class FigureChange(BaseModel):
 
 
 class EndpointChange(BaseModel):
-    """One endpoint in both captures. Waits are medians of the responses that were not 5xx."""
+    """One endpoint in both captures. Waits are medians of the successful network 2xx responses."""
 
     kind: ChangeKind
     method: str
@@ -81,6 +85,8 @@ class EndpointChange(BaseModel):
     after_failures: int
     before_wait_ms: float | None
     after_wait_ms: float | None
+    before_samples: int = 0
+    after_samples: int = 0
     is_few_samples: bool  # a change seen in so few requests can be chance
 
     @property
@@ -127,8 +133,11 @@ def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[Figure
     def failed(report: HarAnalysisReport) -> float:
         return float(sum(incident.failure_count for incident in report.incidents))
 
-    def tail(report: HarAnalysisReport) -> float | None:
-        return tail_value(report.overall_timings) if report.overall_timings.count else None
+    def percentile(report: HarAnalysisReport, minimum: int) -> float | None:
+        stats = report.overall_timings
+        if stats.count < minimum:
+            return None
+        return stats.p95 if minimum == MIN_SAMPLES_FOR_TAIL_PERCENTILES else stats.p99
 
     def in_flight(report: HarAnalysisReport) -> float | None:
         # Not the capture's length, which depends on when the recording was stopped
@@ -141,7 +150,22 @@ def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[Figure
         change("Requests", "count", before.total_requests, after.total_requests),
         change("Failed", "count", failed(before), failed(after)),
         change("Typical response", "ms", before.overall_timings.p50, after.overall_timings.p50),
-        change("Slow responses", "ms", tail(before), tail(after)),
+        change("Maximum response", "ms", before.overall_timings.max, after.overall_timings.max),
+        change(
+            "p95 response",
+            "ms",
+            percentile(before, MIN_SAMPLES_FOR_TAIL_PERCENTILES),
+            percentile(after, MIN_SAMPLES_FOR_TAIL_PERCENTILES),
+        ),
+        change(
+            "p99 response",
+            "ms",
+            percentile(before, MIN_SAMPLES_FOR_P99),
+            percentile(after, MIN_SAMPLES_FOR_P99),
+        ),
+        change(
+            "Measured responses", "count", before.overall_timings.count, after.overall_timings.count
+        ),
         change(
             "Transferred", "bytes", before.total_bytes_transferred, after.total_bytes_transferred
         ),
@@ -149,8 +173,18 @@ def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[Figure
     ]
 
 
-def _was_answered(endpoint: EndpointStats) -> bool:
-    return any(HTTPStatus.OK <= status < HTTPStatus.BAD_REQUEST for status in endpoint.status_codes)
+def _recovery(before: EndpointStats, after: EndpointStats) -> ChangeKind:
+    if before.failed_urls and before.failed_urls <= after.successful_urls:
+        return ChangeKind.FIXED
+    if after.local_count == after.count:
+        return ChangeKind.LOCAL
+    if all(
+        HTTPStatus.MULTIPLE_CHOICES <= status < HTTPStatus.BAD_REQUEST
+        and status != HTTPStatus.NOT_MODIFIED
+        for status in after.status_codes
+    ):
+        return ChangeKind.REDIRECT
+    return ChangeKind.UNVERIFIED
 
 
 def _kind(
@@ -163,9 +197,9 @@ def _kind(
         return ChangeKind.STILL_FAILING if failed_before else ChangeKind.NEWLY_FAILING
     if before is None:
         return ChangeKind.ONLY_AFTER
-    if before.failure_count and _was_answered(after):
-        return ChangeKind.FIXED
-    base = known_ms(before.served_wait_timings.p50)
+    if before.failure_count:
+        return _recovery(before, after)
+    base = known_ms(before.successful_wait_timings.p50)
     if difference_ms is None or abs(difference_ms) < max(MIN_CHANGE_MS, base * MIN_CHANGE_RATIO):
         return ChangeKind.UNCHANGED
     return ChangeKind.SLOWER if difference_ms > 0 else ChangeKind.FASTER
@@ -182,11 +216,15 @@ def compare_reports(
         first = before_endpoints.get((method, url_pattern))
         second = after_endpoints.get((method, url_pattern))
         waits = (
-            first.served_wait_timings.p50 if first else None,
-            second.served_wait_timings.p50 if second else None,
+            first.successful_wait_timings.p50 if first else None,
+            second.successful_wait_timings.p50 if second else None,
         )
         difference = None if waits[0] is None or waits[1] is None else waits[1] - waits[0]
         counts = (first.count if first else 0, second.count if second else 0)
+        samples = (
+            first.successful_wait_timings.count if first else 0,
+            second.successful_wait_timings.count if second else 0,
+        )
         changes.append(
             EndpointChange(
                 kind=_kind(first, second, difference),
@@ -198,7 +236,9 @@ def compare_reports(
                 after_failures=second.failure_count if second else 0,
                 before_wait_ms=waits[0],
                 after_wait_ms=waits[1],
-                is_few_samples=min(counts) < FEW_SAMPLES,
+                before_samples=samples[0],
+                after_samples=samples[1],
+                is_few_samples=min(samples) < FEW_SAMPLES,
             )
         )
     order = {kind: rank for rank, kind in enumerate(ChangeKind)}
@@ -211,9 +251,15 @@ def compare_reports(
         )
     )
     notes = [
+        "Fixed requires network 2xx for every previously failed URL and no failures. "
+        "Verify the same operation and workload. p95 requires 20 measurements and p99 needs 100.",
         "Two captures differ by chance too. Trust a change more when it has several samples or "
-        "comes back in another pair of captures."
+        "comes back in another pair of captures.",
     ]
+    if any(r.transfer_unknown_count or r.transfer_body_only_count for r in (before, after)):
+        notes.append("Byte differences can reflect incomplete transfer evidence.")
+    if before.unavailable_duration_count or after.unavailable_duration_count:
+        notes.append("Requests in progress covers known intervals only.")
     hosts = [{urlsplit(e.url_pattern).netloc for e in r.endpoints} for r in (before, after)]
     if hosts[0] and hosts[1] and not hosts[0] & hosts[1]:
         notes.insert(
@@ -262,7 +308,7 @@ def comparison_sections(comparison: CaptureComparison) -> list[ReportSection]:
     sections = [
         ReportSection(
             title="Headline figures",
-            note="",
+            note=" ".join(comparison.notes),
             headers=("Figure", "Before", "After", "Difference"),
             rows=[
                 (
@@ -280,9 +326,10 @@ def comparison_sections(comparison: CaptureComparison) -> list[ReportSection]:
             ReportSection(
                 title="Changed endpoints",
                 note=(
-                    "Wait = median time to first byte of responses that were not 5xx. Slower and "
+                    "Wait = median time to first byte of successful network 2xx responses. "
+                    "Slower and "
                     f"faster mean at least {MIN_CHANGE_MS:.0f} ms and {MIN_CHANGE_RATIO:.0%}. "
-                    f"* = fewer than {FEW_SAMPLES} requests on one side."
+                    f"* = fewer than {FEW_SAMPLES} measured waits on one side."
                 ),
                 headers=("Change", "Request", "Failed", "Wait before", "Wait after", "Difference"),
                 rows=[
@@ -291,13 +338,13 @@ def comparison_sections(comparison: CaptureComparison) -> list[ReportSection]:
                         change.request,
                         f"{change.before_failures} of {change.before_count} → "
                         f"{change.after_failures} of {change.after_count}",
-                        format_wait(change.before_wait_ms),
-                        format_wait(change.after_wait_ms),
+                        f"{format_wait(change.before_wait_ms)} (n={change.before_samples})",
+                        f"{format_wait(change.after_wait_ms)} (n={change.after_samples})",
                         format_difference(change.wait_difference_ms, "ms"),
                     )
                     for change in changed[:SHOWN_ENDPOINTS]
                 ],
-                footnotes=tuple(footnotes),
+                footnotes=tuple(footnotes[len(comparison.notes) :]),
             )
         )
     return sections

@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..cli import (
+    WAIT_PROFILES,
     AnalyzerSettings,
     EndpointStats,
     HarAnalysisReport,
@@ -160,6 +162,7 @@ class MainWindow(QMainWindow):
         self.report_text = text_browser()
         self.tabs = QTabWidget()
         self.show_query = Switch("Show query strings")
+        self.profile = QComboBox()
         self.slow_seconds = QDoubleSpinBox()
         self.export_action = QAction("Export report…", self)
         self._pages = QStackedWidget()
@@ -203,6 +206,10 @@ class MainWindow(QMainWindow):
         self.show_query.toggled.connect(self._show_query_toggled)
         toolbar.addWidget(self.show_query)
         toolbar.addSeparator()
+        self.profile.addItems(["compatibility", *WAIT_PROFILES])
+        self.profile.setToolTip("Wait profile. Compatibility uses the adjacent custom limit.")
+        self.profile.currentTextChanged.connect(self._profile_changed)
+        toolbar.addWidget(self.profile)
         toolbar.addWidget(plain_label("Slow means over"))
         self.slow_seconds.setRange(0.1, 600)
         self.slow_seconds.setDecimals(1)
@@ -300,7 +307,9 @@ class MainWindow(QMainWindow):
     def _new_task(self, path: Path) -> AnalysisTask:
         """Prepare to analyze ``path``; ``_task_count`` is its request number."""
         self._task_count += 1
-        settings = AnalyzerSettings(slow_endpoint_ms=self.slow_seconds.value() * 1000)
+        settings = AnalyzerSettings(
+            profile=self.profile.currentText(), slow_endpoint_ms=self.slow_seconds.value() * 1000
+        )
         task = AnalysisTask(self._task_count, path, settings)
         self._tasks[self._task_count] = task
         return task
@@ -503,6 +512,19 @@ class MainWindow(QMainWindow):
             return float(str(self.settings.value(SLOW_SECONDS_SETTING, default)))
         except ValueError:
             return default
+
+    @Slot(str)
+    def _profile_changed(self, profile: str) -> None:
+        self.slow_seconds.setEnabled(profile == "compatibility")
+        self.slow_seconds.blockSignals(True)
+        self.slow_seconds.setValue(
+            WAIT_PROFILES[profile][0] / 1000
+            if profile in WAIT_PROFILES
+            else self._saved_slow_seconds()
+        )
+        self.slow_seconds.blockSignals(False)
+        if self.loaded:
+            self.open_capture(self.loaded.path)
 
     @Slot(float)
     def _slow_seconds_changed(self, seconds: float) -> None:

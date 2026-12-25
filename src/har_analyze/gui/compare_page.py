@@ -37,6 +37,9 @@ CHANGE_TEXT = {
     ChangeKind.STILL_FAILING: "✖ Still failing",
     ChangeKind.SLOWER: "▲ Slower",
     ChangeKind.FIXED: "✓ Fixed",
+    ChangeKind.LOCAL: "Served locally",
+    ChangeKind.REDIRECT: "Redirected",
+    ChangeKind.UNVERIFIED: "Recovery unverified",
     ChangeKind.FASTER: "▼ Faster",
     ChangeKind.ONLY_AFTER: "+ Only after",
     ChangeKind.ONLY_BEFORE: "- Only before",
@@ -96,7 +99,7 @@ class ComparePage(QWidget):
         above = QHBoxLayout()
         above.addWidget(
             hint_label(
-                "Wait is the median time to first byte. Slower and faster mean at least "
+                "Wait is the median network 2xx TTFB. Slower and faster mean at least "
                 f"{MIN_CHANGE_MS:.0f} ms and {MIN_CHANGE_RATIO:.0%}. Double-click to see requests."
             ),
             1,
@@ -178,8 +181,11 @@ class ComparePage(QWidget):
 
 
 def _tip(change: EndpointChange) -> str:
-    few = "<br>Few requests, so this can be chance." if change.is_few_samples else ""
-    return f"<qt>{escape(change.request)}{few}</qt>"
+    few = "<br>Few measured waits, so this can be chance." if change.is_few_samples else ""
+    return (
+        f"<qt>{escape(change.request)}<br>Network 2xx waits: {change.before_samples} → "
+        f"{change.after_samples}{few}</qt>"
+    )
 
 
 def _columns() -> list[Column[EndpointChange]]:

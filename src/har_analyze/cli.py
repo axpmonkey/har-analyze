@@ -6,7 +6,7 @@ Analyze HAR files with deterministic performance insights.
 
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 import base64
 import binascii

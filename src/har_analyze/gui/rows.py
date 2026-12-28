@@ -235,17 +235,21 @@ class RowFilter:
 
     def matches(self, row: RequestRow) -> bool:
         """Return True when ``row`` passes every restriction."""
+        if (
+            (self.host and row.host != self.host)
+            or (self.kind and row.kind != self.kind)
+            or (self.problems_only and not row.is_problem)
+            or (self.chosen is not None and row.entry_index not in self.chosen)
+        ):
+            return False
+        words = self.text.casefold().split()
+        if not words:
+            return True
         searched = (
             f"{row.method} {row.signature} {row.host}{row.path_with_query} "
             f"{row.server_ip} {' '.join(row.correlation.values())}"
         ).casefold()
-        return (
-            (not self.host or row.host == self.host)
-            and (not self.kind or row.kind == self.kind)
-            and (not self.problems_only or row.is_problem)
-            and (self.chosen is None or row.entry_index in self.chosen)
-            and all(word in searched for word in self.text.casefold().split())
-        )
+        return all(word in searched for word in words)
 
 
 def incident_rows(incident: Incident, rows: Iterable[RequestRow]) -> frozenset[int]:
@@ -296,7 +300,8 @@ def time_buckets(rows: Iterable[RequestRow]) -> tuple[list[TimeBucket], float]:
     counted = [row for row in rows if not row.stream_kind]
     if not counted:
         return [], BUCKET_WIDTHS_MS[0]
-    span = max(row.offset_ms for row in counted)
+    first_offset = min(row.offset_ms for row in counted)
+    span = max(row.offset_ms for row in counted) - first_offset
     width = next((w for w in BUCKET_WIDTHS_MS if span / w < MAX_BUCKETS), BUCKET_WIDTHS_MS[-1])
     grouped: dict[int, list[RequestRow]] = defaultdict(list)
     for row in counted:

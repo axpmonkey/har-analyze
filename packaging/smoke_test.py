@@ -106,6 +106,20 @@ def differences(report: dict[str, object]) -> list[str]:
     ]
 
 
+def _check_exports(folder: Path) -> str | None:
+    for name in ("report.json", "report.md", "report.html"):
+        text = (folder / name).read_text(encoding="utf-8")
+        if not text.strip():
+            return f"{name} is empty"
+        if SECRET in text:
+            return f"{name} shows a query string that should be hidden"
+        if "app.example.test" not in text:
+            return f"{name} is missing expected report content"
+    if "&lt;redacted&gt;" not in (folder / "report.html").read_text(encoding="utf-8"):
+        return "report.html dropped <redacted> tokens (MarkdownNoHTML missing?)"
+    return None
+
+
 def main() -> int:
     """Run the program on the capture; 0 when its files and figures are right."""
     program, folder = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
@@ -123,10 +137,9 @@ def main() -> int:
     if empty := [name for name in PICTURES if (folder / name).stat().st_size == 0]:
         print("Empty pictures:", ", ".join(empty))
         return 1
-    for name in ("report.json", "report.md", "report.html"):
-        if SECRET in (folder / name).read_text(encoding="utf-8"):
-            print(f"{name} shows a query string that should be hidden")
-            return 1
+    if export_error := _check_exports(folder):
+        print(export_error)
+        return 1
     document = json.loads((folder / "report.json").read_text(encoding="utf-8"))
     if wrong := differences(document["report"]):
         print("Wrong figures:", *wrong, sep="\n  ")

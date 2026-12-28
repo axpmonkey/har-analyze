@@ -86,7 +86,6 @@ class ComparePage(QWidget):
         self.swap_button.clicked.connect(self.swap_clicked)
         self.export_button.clicked.connect(self.export_clicked)
         self.all_endpoints.toggled.connect(self._fill_table)
-        self.table.doubleClicked.connect(self._row_activated)
         self.table.activated.connect(self._row_activated)
         self.clear()
 
@@ -199,12 +198,12 @@ def _columns() -> list[Column[EndpointChange]]:
         Column(
             "Failed before",
             lambda c: failed(c.before_failures, c.before_count),
-            lambda c: c.before_failures,
+            lambda c: c.before_failures if c.before_count else None,
         ),
         Column(
             "Failed after",
             lambda c: failed(c.after_failures, c.after_count),
-            lambda c: c.after_failures,
+            lambda c: c.after_failures if c.after_count else None,
         ),
         Column("Wait before", lambda c: format_wait(c.before_wait_ms), lambda c: c.before_wait_ms),
         Column("Wait after", lambda c: format_wait(c.after_wait_ms), lambda c: c.after_wait_ms),
@@ -216,7 +215,7 @@ def _columns() -> list[Column[EndpointChange]]:
         Column(
             "Samples",
             lambda c: "few" if c.is_few_samples else "enough",
-            lambda c: min(c.before_count, c.after_count),
+            lambda c: min(c.before_samples, c.after_samples),
             is_number=False,
         ),
         Column("Request", lambda c: c.request, lambda c: c.request, is_number=False),

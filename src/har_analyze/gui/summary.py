@@ -21,6 +21,7 @@ from ..cli import (
     format_bytes,
     format_duration_ms,
     known_ms,
+    redact_text_urls,
     tail_label,
     tail_value,
 )
@@ -70,11 +71,23 @@ def verdict(report: HarAnalysisReport) -> tuple[str, str]:
             return "Insufficient evidence", "warning"
         return "✓ No problems found", "ok"
     count = len(findings)
+    incident_count = len(report.incidents)
+    if count == 0 and incident_count:
+        noun = "incident" if incident_count == 1 else "incidents"
+        return f"{SEVERITY_TEXT[worst]}: {incident_count} {noun}", STATUS_OF[worst]
     noun = "finding" if count == 1 else "findings"
+    if incident_count and all(
+        SEVERITY_ORDER.index(f.severity) > SEVERITY_ORDER.index(worst) for f in findings
+    ):
+        inc_noun = "incident" if incident_count == 1 else "incidents"
+        return (
+            f"{SEVERITY_TEXT[worst]}: {count} {noun}, {incident_count} {inc_noun}",
+            STATUS_OF[worst],
+        )
     return f"{SEVERITY_TEXT[worst]}: {count} {noun}", STATUS_OF[worst]
 
 
-def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
+def findings_html(report: HarAnalysisReport, theme: Theme, *, show_query: bool = False) -> str:
     """Findings in the report's own order, then page loads and general page advice."""
 
     def finding(item: KeyFinding) -> str:
@@ -96,7 +109,7 @@ def findings_html(report: HarAnalysisReport, theme: Theme) -> str:
         parts.append("<h3>Coverage and activity</h3>")
         parts.extend(f"<p>{escape(line)}</p>" for line in evidence)
     if report.pages:
-        parts += ["<h3>Page loads</h3>", _pages_html(report.pages, theme)]
+        parts += ["<h3>Page loads</h3>", _pages_html(report.pages, theme, show_query=show_query)]
     if advice:
         parts += ["<h3>Front-end advice</h3>", *advice]
     return "".join(parts)
@@ -128,9 +141,9 @@ def _elapsed_html(elapsed: ElapsedBreakdown, theme: Theme) -> list[str]:
     ]
 
 
-def _pages_html(pages: list[PageSummary], theme: Theme) -> str:
+def _pages_html(pages: list[PageSummary], theme: Theme, *, show_query: bool = False) -> str:
     rows = "".join(
-        f"<p>{escape(page.title or page.page_id)}<br>"
+        f"<p>{escape(redact_text_urls(page.title or page.page_id, show_query=show_query))}<br>"
         f'<span style="color:{theme.muted_text}">'
         f"content ready {escape(format_duration_ms(page.dom_content_loaded_ms))}, "
         f"loaded {escape(format_duration_ms(page.load_ms))}, "
@@ -161,9 +174,7 @@ class SummaryPage(QWidget):
         self.incident_title = heading_label("")
         self.host_model: RowsModel[DomainAnalysis] = RowsModel(_host_columns())
         self.hosts: QTableView = table_view(self.host_model)
-        self.incidents.doubleClicked.connect(self._incident_activated)
         self.incidents.activated.connect(self._incident_activated)
-        self.hosts.doubleClicked.connect(self._host_activated)
         self.hosts.activated.connect(self._host_activated)
         for table in (self.incidents, self.hosts):
             table.horizontalHeader().setStretchLastSection(True)
@@ -196,10 +207,12 @@ class SummaryPage(QWidget):
         layout.addLayout(tiles)
         layout.addWidget(body, 1)
 
-    def show_report(self, report: HarAnalysisReport, theme: Theme) -> None:
+    def show_report(
+        self, report: HarAnalysisReport, theme: Theme, *, show_query: bool = False
+    ) -> None:
         """Show ``report``."""
         self._show_figures(report, theme)
-        self.findings.setHtml(findings_html(report, theme))
+        self.findings.setHtml(findings_html(report, theme, show_query=show_query))
         failures = sum(incident.failure_count for incident in report.incidents)
         self.incident_title.setText(f"Failed requests, grouped by endpoint ({failures:,})")
         self.incident_model.set_rows(report.incidents)
@@ -229,9 +242,17 @@ class SummaryPage(QWidget):
             f"{tail_label(timings)}, longest {format_duration_ms(known_ms(timings.max))}",
         )
         unknown = report.transfer_unknown_count
+        body_only = report.transfer_body_only_count
+        transfer_remark = (
+            f"{unknown:,} of unknown size"
+            if unknown
+            else f"{body_only:,} body bytes only"
+            if body_only
+            else "headers and bodies received"
+        )
         self.transferred.show_figure(
             format_bytes(report.total_bytes_transferred),
-            f"{unknown:,} of unknown size" if unknown else "headers and bodies received",
+            transfer_remark,
         )
         if report.capture_start and report.capture_end:
             length = (report.capture_end - report.capture_start).total_seconds() * 1000

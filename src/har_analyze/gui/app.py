@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,18 +28,23 @@ def run_self_check(app: QApplication, window: MainWindow, folder: Path, capture:
     """
 
     def save_and_quit() -> None:
-        saved = True
-        for index in range(window.tabs.count()):
-            window.tabs.setCurrentIndex(index)
-            app.processEvents()  # let the tab draw before its picture is taken
-            name = window.tabs.tabText(index).lower().replace(" ", "-")
-            saved = window.grab().save(str(folder / f"{name}.png")) and saved
-        for suffix in ("json", "md", "html"):
-            window.export_report(folder / f"report.{suffix}")
+        try:
+            saved = True
+            for index in range(window.tabs.count()):
+                window.tabs.setCurrentIndex(index)
+                app.processEvents()  # let the tab draw before its picture is taken
+                name = window.tabs.tabText(index).lower().replace(" ", "-")
+                saved = window.grab().save(str(folder / f"{name}.png")) and saved
+            for suffix in ("json", "md", "html"):
+                window.export_report(folder / f"report.{suffix}")
+        except Exception as exc:
+            fail(f"{type(exc).__name__}: {exc}")
+            return
         app.exit(0 if saved else 1)
 
     def fail(text: str) -> None:
-        (folder / "error.txt").write_text(text, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            (folder / "error.txt").write_text(text, encoding="utf-8")
         app.exit(1)
 
     window.analysis_shown.connect(save_and_quit)
@@ -63,7 +69,9 @@ def main() -> None:
     window = MainWindow()
     window.show()
     arguments = app.arguments()[1:]
-    if arguments[:1] == [SELF_CHECK_OPTION] and len(arguments) == SELF_CHECK_ARGUMENT_COUNT:
+    if arguments[:1] == [SELF_CHECK_OPTION]:
+        if len(arguments) != SELF_CHECK_ARGUMENT_COUNT:
+            sys.exit(f"Usage: har-analyze-gui {SELF_CHECK_OPTION} OUTPUT_FOLDER CAPTURE.har")
         sys.exit(run_self_check(app, window, Path(arguments[1]), Path(arguments[2])))
     if arguments:
         window.open_capture(Path(arguments[0]))

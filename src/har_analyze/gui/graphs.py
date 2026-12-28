@@ -107,7 +107,7 @@ class GraphsPage(QWidget):
         self.count_plot.setXLink(self.time_plot)
         self.points: dict[str, Any] = {}
         self._build_layout()
-        self.log_scale.toggled.connect(self._draw_times)
+        self.log_scale.toggled.connect(self._log_scale_changed)
         self.host_bars.bar_clicked.connect(self.host_clicked)
         self.endpoint_bars.bar_clicked.connect(self.endpoint_clicked)
 
@@ -231,7 +231,10 @@ class GraphsPage(QWidget):
         )
 
     @Slot()
-    def _draw_times(self) -> None:
+    def _log_scale_changed(self) -> None:
+        self._draw_times(reset_x=False)
+
+    def _draw_times(self, *, reset_x: bool = True) -> None:
         is_log = self.log_scale.isChecked()
         requests = [row for row in self._rows if not row.stream_kind]
         drawn = [row for row in requests if row.total_ms >= 0]
@@ -266,10 +269,18 @@ class GraphsPage(QWidget):
         longest = max((row.total_ms for row in drawn), default=1.0)
         low = math.log10(LOG_FLOOR_MS) - 0.2 if is_log else 0.0
         high = math.log10(max(longest, 1.0)) + 0.2 if is_log else longest * 1.08 or 1.0
-        end = max((row.offset_ms for row in requests), default=0.0) or 1.0
-        self.time_plot.setLimits(xMin=-end * 0.03, xMax=end * 1.03)
         self.time_plot.setYRange(low, high, padding=0)
-        self.time_plot.setXRange(-end * 0.01, end * 1.03, padding=0)
+        if reset_x:
+            buckets, width = time_buckets(self._rows)
+            start = min((row.offset_ms for row in requests), default=0.0)
+            if buckets:
+                start = min(start, buckets[0].start_ms)
+            end = max((row.offset_ms for row in requests), default=0.0)
+            if buckets:
+                end = max(end, buckets[-1].start_ms + width)
+            span = max(end - start, 1.0)
+            self.time_plot.setLimits(xMin=start - span * 0.03, xMax=end + span * 0.03)
+            self.time_plot.setXRange(start - span * 0.01, end + span * 0.03, padding=0)
         missing = len(requests) - len(drawn)
         streams = len(self._rows) - len(requests)
         notes = [f"{missing:,} without a recorded duration"] if missing else []

@@ -10,6 +10,7 @@ from typing import override
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import (
     QAction,
+    QCloseEvent,
     QColor,
     QDragEnterEvent,
     QDropEvent,
@@ -19,7 +20,6 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 from PySide6.QtWidgets import (
-    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -57,7 +57,7 @@ from ..compare import (
 from .compare_page import ComparePage
 from .graphs import GraphsPage
 from .rows import RequestRow, RowFilter, build_rows, endpoint_rows, incident_rows
-from .style import Switch, card, style_sheet
+from .style import ChoiceBox, Switch, card, style_sheet
 from .summary import SummaryPage, verdict
 from .theme import DARK, LIGHT, Theme
 from .waterfall import WaterfallPage
@@ -120,11 +120,17 @@ class AnalysisTask(QRunnable):
             self.signals.finished.emit(self._request, loaded)
 
 
+_MARKDOWN_FEATURES = (
+    QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+    | QTextDocument.MarkdownFeature.MarkdownNoHTML
+)
+
+
 def _write_text_report(path: Path, markdown: str) -> None:
     text = markdown
     if path.suffix.lower() in (".html", ".htm"):
         document = QTextDocument()
-        document.setMarkdown(markdown)
+        document.setMarkdown(markdown, _MARKDOWN_FEATURES)
         text = document.toHtml()
     write_text_atomic(path, text)
 
@@ -162,13 +168,14 @@ class MainWindow(QMainWindow):
         self.report_text = text_browser()
         self.tabs = QTabWidget()
         self.show_query = Switch("Show query strings")
-        self.profile = QComboBox()
+        self.profile = ChoiceBox()
         self.slow_seconds = QDoubleSpinBox()
         self.export_action = QAction("Export report…", self)
         self._pages = QStackedWidget()
         self._request = 0
         self._compare_request = 0
         self._task_count = 0
+        self._pending_path: Path | None = None
         self._tasks: dict[int, AnalysisTask] = {}
 
         self.setWindowTitle(APP_NAME)
@@ -297,6 +304,9 @@ class MainWindow(QMainWindow):
         """Analyze ``path`` in the background and show it when done."""
         task = self._new_task(path)
         self._request = self._task_count
+        self._pending_path = path
+        self._compare_request = 0
+        self.export_action.setEnabled(False)
         task.signals.finished.connect(self._show_capture)
         task.signals.failed.connect(self._show_failure)
         self.message.setText(f"Reading {path.name}…")
@@ -320,6 +330,7 @@ class MainWindow(QMainWindow):
         if request != self._request:
             return  # another capture was opened in the meantime
         is_same_capture = self.loaded is not None and self.loaded.path == loaded.path
+        self._pending_path = None
         self.loaded = loaded
         self.setWindowTitle(f"{loaded.file_name} - {APP_NAME}")
         self.waterfall_page.show_rows(loaded.rows)
@@ -346,7 +357,11 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return
+        self._pending_path = None
+        self._compare_request = 0
         self.loaded = None
+        self.other = None
+        self.compare_page.clear()
         self.open_button.show()
         self.export_action.setEnabled(False)
         self.message.setText(f"Could not analyze this file.\n\n{text}\n\n{WELCOME_TEXT}")
@@ -354,8 +369,10 @@ class MainWindow(QMainWindow):
         self.analysis_failed.emit(text)
 
     def _show_texts(self, loaded: LoadedCapture) -> None:
-        self.summary_page.show_report(loaded.report, self.theme)
-        self.report_text.setMarkdown(self._markdown(loaded))
+        self.summary_page.show_report(
+            loaded.report, self.theme, show_query=self.show_query.isChecked()
+        )
+        self.report_text.document().setMarkdown(self._markdown(loaded), _MARKDOWN_FEATURES)
 
     def _markdown(self, loaded: LoadedCapture) -> str:
         formatter = OutputFormatter(show_query=self.show_query.isChecked())
@@ -504,6 +521,14 @@ class MainWindow(QMainWindow):
         else:
             _write_text_report(path, comparison_markdown(comparison))
 
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._request = 0
+        self._compare_request = 0
+        QThreadPool.globalInstance().waitForDone()
+        self._tasks.clear()
+        super().closeEvent(event)
+
     # ---------------------------------------------------------------- appearance
 
     def _saved_slow_seconds(self) -> float:
@@ -512,6 +537,9 @@ class MainWindow(QMainWindow):
             return float(str(self.settings.value(SLOW_SECONDS_SETTING, default)))
         except ValueError:
             return default
+
+    def _active_capture_path(self) -> Path | None:
+        return self._pending_path or (self.loaded.path if self.loaded else None)
 
     @Slot(str)
     def _profile_changed(self, profile: str) -> None:
@@ -523,20 +551,20 @@ class MainWindow(QMainWindow):
             else self._saved_slow_seconds()
         )
         self.slow_seconds.blockSignals(False)
-        if self.loaded:
-            self.open_capture(self.loaded.path)
+        if path := self._active_capture_path():
+            self.open_capture(path)
 
     @Slot(float)
     def _slow_seconds_changed(self, seconds: float) -> None:
         self.settings.setValue(SLOW_SECONDS_SETTING, seconds)
-        if self.loaded:
-            self.open_capture(self.loaded.path)
+        if path := self._active_capture_path():
+            self.open_capture(path)
 
     @Slot()
     def _show_query_toggled(self) -> None:
         self.waterfall_page.set_appearance(self.theme, show_query=self.show_query.isChecked())
         if self.loaded:
-            self.report_text.setMarkdown(self._markdown(self.loaded))
+            self._show_texts(self.loaded)
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(style_sheet(self.theme))

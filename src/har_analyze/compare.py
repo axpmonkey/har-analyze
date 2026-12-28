@@ -88,12 +88,22 @@ class EndpointChange(BaseModel):
     before_samples: int = 0
     after_samples: int = 0
     is_few_samples: bool  # a change seen in so few requests can be chance
+    show_scheme: bool = False
 
     @property
     def request(self) -> str:
-        """Method, host and path template."""
+        """Method, host and path template (with scheme when two schemes share host+path)."""
         parts = urlsplit(self.url_pattern)
-        return f"{self.method} {parts.netloc}{parts.path}"
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if (host and port is not None) else (host or parts.netloc)
+        prefix = f"{parts.scheme}://" if self.show_scheme and parts.scheme else ""
+        return f"{self.method} {prefix}{netloc}{parts.path}"
 
     @property
     def wait_difference_ms(self) -> float | None:
@@ -173,12 +183,10 @@ def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[Figure
     ]
 
 
-def _recovery(before: EndpointStats, after: EndpointStats) -> ChangeKind:
-    if before.failed_urls and before.failed_urls <= after.successful_urls:
-        return ChangeKind.FIXED
+def _non_network_success_kind(after: EndpointStats) -> ChangeKind:
     if after.local_count == after.count:
         return ChangeKind.LOCAL
-    if all(
+    if after.status_codes and all(
         HTTPStatus.MULTIPLE_CHOICES <= status < HTTPStatus.BAD_REQUEST
         and status != HTTPStatus.NOT_MODIFIED
         for status in after.status_codes
@@ -187,7 +195,13 @@ def _recovery(before: EndpointStats, after: EndpointStats) -> ChangeKind:
     return ChangeKind.UNVERIFIED
 
 
-def _kind(
+def _recovery(before: EndpointStats, after: EndpointStats) -> ChangeKind:
+    if before.failed_urls and before.failed_urls <= after.successful_urls:
+        return ChangeKind.FIXED
+    return _non_network_success_kind(after)
+
+
+def _kind(  # noqa: PLR0911 - ordered state classification
     before: EndpointStats | None, after: EndpointStats | None, difference_ms: float | None
 ) -> ChangeKind:
     if after is None:
@@ -199,6 +213,10 @@ def _kind(
         return ChangeKind.ONLY_AFTER
     if before.failure_count:
         return _recovery(before, after)
+    if before.network_success_count > 0 and after.network_success_count == 0:
+        non_network = _non_network_success_kind(after)
+        if non_network in (ChangeKind.LOCAL, ChangeKind.REDIRECT):
+            return non_network
     base = known_ms(before.successful_wait_timings.p50)
     if difference_ms is None or abs(difference_ms) < max(MIN_CHANGE_MS, base * MIN_CHANGE_RATIO):
         return ChangeKind.UNCHANGED
@@ -209,12 +227,25 @@ def compare_reports(
     before: HarAnalysisReport, after: HarAnalysisReport, before_name: str, after_name: str
 ) -> CaptureComparison:
     """Compare two reports; both must come from the same path and expected-response rules."""
+    if (
+        before.settings.expected_rules != after.settings.expected_rules
+        or before.settings.path_rules != after.settings.path_rules
+    ):
+        raise ValueError(
+            "Both reports must be analyzed with the same expected_rules and path_rules"
+        )
     before_endpoints = {(e.method, e.url_pattern): e for e in before.endpoints}
     after_endpoints = {(e.method, e.url_pattern): e for e in after.endpoints}
+    all_keys = {**before_endpoints, **after_endpoints}
+    schemes_by_target: dict[tuple[str, str, str], set[str]] = {}
+    for method, url_pattern in all_keys:
+        parts = urlsplit(url_pattern)
+        schemes_by_target.setdefault((method, parts.netloc, parts.path), set()).add(parts.scheme)
     changes: list[EndpointChange] = []
-    for method, url_pattern in {**before_endpoints, **after_endpoints}:
+    for method, url_pattern in all_keys:
         first = before_endpoints.get((method, url_pattern))
         second = after_endpoints.get((method, url_pattern))
+        parts = urlsplit(url_pattern)
         waits = (
             first.successful_wait_timings.p50 if first else None,
             second.successful_wait_timings.p50 if second else None,
@@ -239,6 +270,7 @@ def compare_reports(
                 before_samples=samples[0],
                 after_samples=samples[1],
                 is_few_samples=min(samples) < FEW_SAMPLES,
+                show_scheme=len(schemes_by_target[(method, parts.netloc, parts.path)]) > 1,
             )
         )
     order = {kind: rank for rank, kind in enumerate(ChangeKind)}

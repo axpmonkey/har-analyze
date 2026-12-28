@@ -8,13 +8,21 @@ license text, so a new dependency cannot be shipped without one.
 
 from __future__ import annotations
 
+import re
 import sys
 from importlib.metadata import Distribution, distributions
 from pathlib import Path
 
 HERE = Path(__file__).parent
-QT_PACKAGES = frozenset({"PySide6_Essentials", "shiboken6"})
+QT_PACKAGES = frozenset({"pyside6-essentials", "shiboken6"})
 LICENSE_NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE")
+_DIST_NORM_RE = re.compile(r"[-_.]+")
+
+
+def _normalize_name(name: str) -> str:
+    return _DIST_NORM_RE.sub("-", name).lower()
+
+
 RULE = "=" * 78
 INTRODUCTION = """\
 THIRD-PARTY LICENSES
@@ -40,12 +48,28 @@ Qt and Qt for Python (PySide6, shiboken6), version {qt_version}
 
 
 def license_texts(package: Distribution) -> list[str]:
-    """The license files the package installed."""
-    paths = [
-        Path(str(package.locate_file(file)))
-        for file in package.files or []
-        if file.name.upper().startswith(LICENSE_NAMES) and file.suffix not in {".py", ".pyc"}
-    ]
+    """The license files the package installed (including PEP 639 ``licenses/`` notices)."""
+    seen: set[Path] = set()
+    paths: list[Path] = []
+    for file in package.files or []:
+        if file.suffix in {".py", ".pyc", ".pyd", ".so", ".dll"}:
+            continue
+        upper_name = file.name.upper()
+        in_dist_licenses = any(
+            part.endswith(".dist-info") for part in file.parts[:-1]
+        ) and "licenses" in [part.lower() for part in file.parts[:-1]]
+        is_license_file = (
+            in_dist_licenses
+            or upper_name.startswith(LICENSE_NAMES)
+            or "LICENSE" in upper_name
+            or "LICENCE" in upper_name
+        )
+        if not is_license_file:
+            continue
+        resolved = Path(str(package.locate_file(file)))
+        if resolved.is_file() and resolved not in seen:
+            seen.add(resolved)
+            paths.append(resolved)
     return [path.read_text(encoding="utf-8", errors="replace").strip() for path in paths]
 
 
@@ -62,9 +86,9 @@ def python_license() -> str:
 def main() -> int:
     """Write the license texts to the file named on the command line."""
     packages = sorted(distributions(), key=lambda package: package.name.lower())
-    versions = {package.name: package.version for package in packages}
+    versions = {_normalize_name(package.name): package.version for package in packages}
     parts = [
-        INTRODUCTION.format(qt_version=versions["PySide6_Essentials"]).strip(),
+        INTRODUCTION.format(qt_version=versions["pyside6-essentials"]).strip(),
         *(
             (HERE / "licenses" / name).read_text(encoding="utf-8").strip()
             for name in ("LGPL-3.0.txt", "GPL-3.0.txt")
@@ -73,7 +97,7 @@ def main() -> int:
     ]
     missing: list[str] = []
     for package in packages:
-        if package.name in QT_PACKAGES:
+        if _normalize_name(package.name) in QT_PACKAGES:
             continue
         texts = license_texts(package)
         if not texts:

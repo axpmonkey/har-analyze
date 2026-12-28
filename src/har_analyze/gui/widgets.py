@@ -96,9 +96,22 @@ class RowsModel[Row](QAbstractTableModel):
     @override
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder, /) -> None:
         self._sorted_by = (column, order) if 0 <= column < len(self._columns) else None
-        self.beginResetModel()
+        self.layoutAboutToBeChanged.emit()
+        old_persistent = self.persistentIndexList()
+        old_rows = [self.rows[idx.row()] for idx in old_persistent]
         self._sort_rows()
-        self.endResetModel()
+        row_positions = {id(row): pos for pos, row in enumerate(self.rows)}
+        new_persistent = [
+            self.index(row_positions[id(row)], idx.column())
+            for idx, row in zip(old_persistent, old_rows, strict=True)
+        ]
+        self.changePersistentIndexList(old_persistent, new_persistent)
+        self.layoutChanged.emit()
+
+    def resort(self) -> None:
+        """Re-apply the active sort order without dropping selection."""
+        if self._sorted_by is not None:
+            self.sort(*self._sorted_by)
 
     @override
     def rowCount(self, parent: AnyIndex = NO_PARENT, /) -> int:
@@ -110,6 +123,10 @@ class RowsModel[Row](QAbstractTableModel):
 
     @override
     def data(self, index: AnyIndex, /, role: int = Qt.ItemDataRole.DisplayRole) -> object:
+        if not index.isValid() or not (
+            0 <= index.row() < len(self.rows) and 0 <= index.column() < len(self._columns)
+        ):
+            return None
         column, row = self._columns[index.column()], self.rows[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
             return column.text(row)

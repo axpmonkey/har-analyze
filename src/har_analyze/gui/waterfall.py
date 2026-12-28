@@ -82,7 +82,10 @@ def format_offset(milliseconds: float) -> str:
     if seconds < 60:  # noqa: PLR2004 - one minute
         return f"{seconds:.10g} s"
     minutes, rest = divmod(seconds, 60)
-    return f"{minutes:.0f} min {rest:.4g} s"
+    if minutes < 60:  # noqa: PLR2004 - one hour
+        return f"{minutes:.0f} min {rest:.6g} s"
+    hours, rem_minutes = divmod(minutes, 60)
+    return f"{hours:.0f} h {rem_minutes:.0f} min {rest:.6g} s"
 
 
 class TimeView(QObject):
@@ -358,7 +361,10 @@ class WaterfallPage(QWidget):
         self.model: RowsModel[RequestRow] = RowsModel(
             self._columns(),
             color_of=self._text_color,
-            tip_of=lambda row: f"{row.method} {row.host}{self._path(row)}\n{status_text(row)}",
+            tip_of=lambda row: (
+                f"<qt>{escape(row.method)} {escape(row.host)}{escape(self._path(row))}"
+                f"<br>{escape(status_text(row))}</qt>"
+            ),
         )
         self.table = QTableView()
         self.table.setObjectName("waterfall")
@@ -375,6 +381,7 @@ class WaterfallPage(QWidget):
         self.header.sectionResized.connect(self._section_resized)
         self.table.viewport().installEventFilter(self)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
+        self.model.modelReset.connect(self._selection_changed)
 
         self.search = QLineEdit()
         self.host_choice = ChoiceBox()
@@ -495,6 +502,7 @@ class WaterfallPage(QWidget):
 
     def set_appearance(self, theme: Theme, *, show_query: bool) -> None:
         """Change colors, and whether query values are readable."""
+        query_changed = self.show_query != show_query
         self.theme = self.delegate.theme = theme
         self.show_query = show_query
         self.header.theme = theme
@@ -502,6 +510,8 @@ class WaterfallPage(QWidget):
         self.legend.set_items(
             [*((str(phase), theme.phases[phase]) for phase in Phase), ("Failed", theme.failed)]
         )
+        if query_changed:
+            self.model.resort()
         self.table.viewport().update()
         self._selection_changed()
 
@@ -518,7 +528,9 @@ class WaterfallPage(QWidget):
         if chosen_label:
             text = self.fontMetrics().elidedText(chosen_label, Qt.TextElideMode.ElideMiddle, 320)
             self.chosen_button.setText(f"✕  {text}")
-            self.chosen_button.setToolTip(f"Only {chosen_label}. Click to list all requests.")
+            self.chosen_button.setToolTip(
+                f"<qt>Only {escape(chosen_label)}. Click to list all requests.</qt>"
+            )
         shown = [row for row in self._rows if row_filter.matches(row)]
         self.model.set_rows(shown)
         self.count_label.setText(f"{len(shown):,} of {len(self._rows):,} requests")
@@ -578,18 +590,21 @@ class WaterfallPage(QWidget):
         """Show the whole time span of the listed requests."""
         rows = self.model.rows
         start = min((row.offset_ms for row in rows), default=0.0)
-        end = max((row.end_ms for row in rows), default=1000.0)
+        end = max(
+            (max(row.end_ms, row.offset_ms + sum(row.phases.values())) for row in rows),
+            default=1000.0,
+        )
         self.time_view.fit(start, end)
 
     @Slot()
     def _time_view_changed(self) -> None:
         view = self.time_view
         full = view.full[1] - view.full[0]
-        page = round(view.span / full * SCROLL_STEPS)
+        page = max(round(view.span / full * SCROLL_STEPS), 1)
         self.time_scroll.blockSignals(True)
         self.time_scroll.setPageStep(page)
         self.time_scroll.setSingleStep(max(page // 10, 1))
-        self.time_scroll.setRange(0, SCROLL_STEPS - page)
+        self.time_scroll.setRange(0, max(SCROLL_STEPS - page, 0))
         self.time_scroll.setValue(round((view.start - view.full[0]) / full * SCROLL_STEPS))
         self.time_scroll.blockSignals(False)
         self.table.viewport().update()

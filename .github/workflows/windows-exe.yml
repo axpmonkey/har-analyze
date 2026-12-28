@@ -26,9 +26,12 @@ jobs:
           version: "0.14.0"
           python-version: "3.14"
           enable-cache: false
-      - name: Check that the tag is the program's version
+      - name: Check that the tag matches both pyproject.toml and __version__
         if: github.ref_type == 'tag'
-        run: grep -qx "__version__ = \"${GITHUB_REF_NAME#v}\"" src/har_analyze/cli.py
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          grep -Fxq "__version__ = \"${VER}\"" src/har_analyze/_version.py
+          grep -Fxq "version = \"${VER}\"" pyproject.toml
       - name: Install the pinned packages
         run: |
           uv venv --python 3.14 .venv
@@ -70,9 +73,15 @@ jobs:
         with:
           name: har-analyze-gui-windows
           path: dist
+      - name: Verify checksum
+        run: cd dist && sha256sum -c har-analyze-gui.exe.sha256
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
-          --verify-tag --generate-notes
+        run: |
+          EXTRA_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${EXTRA_ARGS[@]}"

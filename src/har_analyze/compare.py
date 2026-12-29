@@ -4,34 +4,43 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPStatus
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from .cli import (
+from ._version import __version__
+from .formatter import OutputFormatter
+from .formatting import format_bytes, format_duration_ms
+from .models import (
     MIN_SAMPLES_FOR_P99,
     MIN_SAMPLES_FOR_TAIL_PERCENTILES,
     EndpointStats,
     HarAnalysisReport,
-    OutputFormatter,
-    ReportSection,
-    __version__,
-    format_bytes,
-    format_duration_ms,
     known_ms,
 )
+from .presentation import ColumnSpec, MetricTile, TableBlock, TableRow, Tone
 
 __all__ = [
+    "FEW_SAMPLES",
+    "MIN_CHANGE_MS",
+    "MIN_CHANGE_RATIO",
+    "SHOWN_ENDPOINTS",
     "CaptureComparison",
     "ChangeKind",
+    "ComparisonView",
     "EndpointChange",
     "FigureChange",
+    "build_comparison_view",
     "compare_reports",
     "comparison_json",
     "comparison_markdown",
     "comparison_sections",
+    "format_difference",
+    "format_figure",
+    "format_wait",
 ]
 
 # A difference must be both noticeable and large for the endpoint to count as a change.
@@ -139,6 +148,17 @@ class CaptureComparison(BaseModel):
         return ", ".join(f"{counts[kind]} {kind}" for kind in ChangeKind if counts[kind])
 
 
+@dataclass(frozen=True, slots=True)
+class ComparisonView:
+    """Single canonical view model for comparing two captures across CLI, Markdown, and GUI."""
+
+    title: str
+    headline: str
+    tiles: tuple[MetricTile, ...]
+    sections: tuple[TableBlock, ...]
+    notes: tuple[str, ...]
+
+
 def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[FigureChange]:
     def failed(report: HarAnalysisReport) -> float:
         return float(sum(incident.failure_count for incident in report.incidents))
@@ -150,7 +170,6 @@ def _figures(before: HarAnalysisReport, after: HarAnalysisReport) -> list[Figure
         return stats.p95 if minimum == MIN_SAMPLES_FOR_TAIL_PERCENTILES else stats.p99
 
     def in_flight(report: HarAnalysisReport) -> float | None:
-        # Not the capture's length, which depends on when the recording was stopped
         return report.elapsed.in_flight_ms if report.elapsed else None
 
     def change(name: str, unit: str, first: float | None, second: float | None) -> FigureChange:
@@ -329,57 +348,117 @@ def format_wait(value: float | None) -> str:
     return format_figure(value, "ms")
 
 
-def comparison_sections(comparison: CaptureComparison) -> list[ReportSection]:
-    """Headline figures and changed endpoints, for the terminal and Markdown."""
+_CHANGE_TONE: dict[ChangeKind, Tone] = {
+    ChangeKind.NEWLY_FAILING: "critical",
+    ChangeKind.STILL_FAILING: "critical",
+    ChangeKind.SLOWER: "warning",
+    ChangeKind.FIXED: "ok",
+    ChangeKind.FASTER: "ok",
+}
+
+
+def comparison_sections(comparison: CaptureComparison) -> list[TableBlock]:
+    """Headline figures and changed endpoints, for terminal, Markdown, and GUI."""
     changed = [c for c in comparison.endpoints if c.kind != ChangeKind.UNCHANGED]
-    footnotes = list(comparison.notes)
-    if len(changed) > SHOWN_ENDPOINTS:
-        footnotes.append(
-            f"{len(changed) - SHOWN_ENDPOINTS} more changed endpoint(s) not shown; --json has all"
-        )
+    extra_footnotes = (
+        (f"{len(changed) - SHOWN_ENDPOINTS} more changed endpoint(s) not shown; --json has all",)
+        if len(changed) > SHOWN_ENDPOINTS
+        else ()
+    )
     sections = [
-        ReportSection(
+        TableBlock(
+            id="comparison_figures",
             title="Headline figures",
+            tier="triage",
             note=" ".join(comparison.notes),
-            headers=("Figure", "Before", "After", "Difference"),
-            rows=[
-                (
-                    figure.name,
-                    format_figure(figure.before, figure.unit),
-                    format_figure(figure.after, figure.unit),
-                    format_difference(figure.difference, figure.unit),
+            columns=(
+                ColumnSpec("Figure", "left"),
+                ColumnSpec("Before", "right"),
+                ColumnSpec("After", "right"),
+                ColumnSpec("Difference", "right"),
+            ),
+            rows=tuple(
+                TableRow(
+                    cells=(
+                        figure.name,
+                        format_figure(figure.before, figure.unit),
+                        format_figure(figure.after, figure.unit),
+                        format_difference(figure.difference, figure.unit),
+                    )
                 )
                 for figure in comparison.figures
-            ],
+            ),
         )
     ]
     if changed:
         sections.append(
-            ReportSection(
+            TableBlock(
+                id="comparison_endpoints",
                 title="Changed endpoints",
+                tier="triage",
                 note=(
                     "Wait = median time to first byte of successful network 2xx responses. "
-                    "Slower and "
-                    f"faster mean at least {MIN_CHANGE_MS:.0f} ms and {MIN_CHANGE_RATIO:.0%}. "
-                    f"* = fewer than {FEW_SAMPLES} measured waits on one side."
+                    f"Slower and faster mean at least {MIN_CHANGE_MS:.0f} ms and "
+                    f"{MIN_CHANGE_RATIO:.0%}. * = fewer than {FEW_SAMPLES} measured waits "
+                    "on one side."
                 ),
-                headers=("Change", "Request", "Failed", "Wait before", "Wait after", "Difference"),
-                rows=[
-                    (
-                        f"{change.kind}{' *' if change.is_few_samples else ''}",
-                        change.request,
-                        f"{change.before_failures} of {change.before_count} → "
-                        f"{change.after_failures} of {change.after_count}",
-                        f"{format_wait(change.before_wait_ms)} (n={change.before_samples})",
-                        f"{format_wait(change.after_wait_ms)} (n={change.after_samples})",
-                        format_difference(change.wait_difference_ms, "ms"),
+                columns=(
+                    ColumnSpec("Change", "left"),
+                    ColumnSpec("Request", "left"),
+                    ColumnSpec("Failed", "right"),
+                    ColumnSpec("Wait before", "right"),
+                    ColumnSpec("Wait after", "right"),
+                    ColumnSpec("Difference", "right"),
+                ),
+                rows=tuple(
+                    TableRow(
+                        cells=(
+                            f"{change.kind}{' *' if change.is_few_samples else ''}",
+                            change.request,
+                            f"{change.before_failures} of {change.before_count} → "
+                            f"{change.after_failures} of {change.after_count}",
+                            f"{format_wait(change.before_wait_ms)} (n={change.before_samples})",
+                            f"{format_wait(change.after_wait_ms)} (n={change.after_samples})",
+                            format_difference(change.wait_difference_ms, "ms"),
+                        ),
+                        tone=_CHANGE_TONE.get(change.kind, "neutral"),
                     )
                     for change in changed[:SHOWN_ENDPOINTS]
-                ],
-                footnotes=tuple(footnotes[len(comparison.notes) :]),
+                ),
+                footnotes=extra_footnotes,
             )
         )
     return sections
+
+
+def build_comparison_view(comparison: CaptureComparison) -> ComparisonView:
+    """Build the canonical ``ComparisonView`` shared by CLI, Markdown, and GUI."""
+    tiles = tuple(
+        MetricTile(
+            key=figure.name.lower().replace(" ", "_"),
+            label=figure.name,
+            value=(
+                f"{format_figure(figure.before, figure.unit)} → "
+                f"{format_figure(figure.after, figure.unit)}"
+            ),
+            detail=format_difference(figure.difference, figure.unit),
+            tone=(
+                "critical"
+                if figure.name == "Failed" and (figure.difference or 0) > 0
+                else "ok"
+                if figure.name == "Failed" and (figure.difference or 0) < 0
+                else "neutral"
+            ),
+        )
+        for figure in comparison.figures
+    )
+    return ComparisonView(
+        title=comparison.title,
+        headline=comparison.headline,
+        tiles=tiles,
+        sections=tuple(comparison_sections(comparison)),
+        notes=tuple(comparison.notes),
+    )
 
 
 def comparison_json(comparison: CaptureComparison) -> str:
@@ -395,6 +474,5 @@ def comparison_json(comparison: CaptureComparison) -> str:
 
 def comparison_markdown(comparison: CaptureComparison) -> str:
     """The comparison as a Markdown document."""
-    return OutputFormatter().markdown_sections(
-        comparison.title, comparison.headline, comparison_sections(comparison)
-    )
+    view = build_comparison_view(comparison)
+    return OutputFormatter().markdown_sections(view.title, view.headline, view.sections)

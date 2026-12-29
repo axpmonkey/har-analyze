@@ -6,8 +6,10 @@ gives the exact times and request details you need to find the same requests in 
 
 It comes in two forms that share the same analysis, so their figures always agree:
 
-- **A desktop window**, `har-analyze-gui`, with a summary, a waterfall of every request, graphs,
-  a comparison of two captures and the full report. On Windows it is one `.exe` with nothing to install.
+- **A desktop window**, `har-analyze-gui`, with 3 linked tabs: **Triage** (KPIs, phase attribution,
+  clickable findings and live evidence tables), **Waterfall** (with a collapsible timeline strip,
+  stall/timeout overlays, in-flight concurrency and JVM request inspector), and **Compare**. On
+  Windows it is one `.exe` with nothing to install.
 - **A command**, `har-analyze`, for terminals, scripts and custom thresholds.
 
 Everything runs on your computer. HAR Analyze never uploads a capture and never contacts the
@@ -80,26 +82,30 @@ For a capture that is worth analysing:
 The line above the tabs always shows the most serious level of finding, the number of requests and
 the time they span, the longest request, the bytes transferred, and the tool that made the capture.
 
-### Summary: what is wrong
+### Triage: what is wrong
 
-Start here. The tiles show the headline figures: requests, failures, typical (median) and slow
-(tail) response times, bytes transferred and capture length. Below them:
+Start here. The tiles show the headline figures (requests, failures, typical and tail latency,
+bytes transferred, capture duration) followed by a proportional **Time attribution** bar. Below
+them:
 
-- **Findings**, each with a suggested next step. Page load times and front-end advice follow when
-  the capture has them.
-- **Where the time went**, in clock time: the endpoints that were the only thing in progress, and
-  for how long. Overlapping requests count once. If the page needed that endpoint, making it
-  faster shortens the wait directly; background polling can look the same.
-- **Failed requests, grouped by endpoint**, so one broken service is one line and not fifty.
-- **Hosts**, with each one's health, failures, response times and where most of its time goes.
+- **Key Findings**, each with confidence, guidance, and a **Show requests** drill-down link.
+- **Live evidence tables** switched by pill buttons — **Incidents**, **Stalls**, **Timeouts**,
+  **5xx Origins**, **Elapsed**, **Slow Endpoints**, **Hosts**, **Nodes**, **Sessions**, plus a
+  **More evidence** dropdown for appendix and front-end tables.
 
-Double-click a row in either table to list the requests behind it on the Waterfall tab.
+Double-click any row to list its requests on the **Waterfall** tab.
 
 ### Waterfall: what happened, in order
 
-Every request is one row on a shared time axis. Its bar is split by colour into the
-[phases](#reading-the-figures) of the request. Failed requests are red. Hatching marks time that
-the capture records but does not explain.
+A collapsible **Timeline & Concurrency** strip sits above the waterfall table, plotting latency
+(`Total duration` or `Wait (TTFB)`, linear or log) with shaded **stall** and **error burst** bands,
+dashed **timeout cluster** ceiling lines, and an x-linked **in-flight concurrency** curve. Click
+**Brush range** to drag a time window and live-filter the waterfall below, or click any point to
+select its request.
+
+Below it, every request is one row on a shared time axis split by phase colour. Selecting a request
+opens a 3-column inspector (**Timings + Server-Timing**, **Tier & Error Clues** including responder
+fingerprints and Java exceptions, and **Log Correlation (UTC)** with **Copy for log search**).
 
 | To | Do this |
 | --- | --- |
@@ -111,23 +117,12 @@ the capture records but does not explain.
 | Zoom in time | Hold **Ctrl** (**⌘** on macOS) and scroll over the bars, or use **-** and **+** |
 | See every listed request again | Select **Fit** |
 
-### Graphs: patterns over time
-
-- **Response time by start time** shows whether slowness is constant, comes in bursts or grows.
-  **Log scale** keeps fast and very slow requests readable together.
-- **Requests started** shows bursts, and whether failures cluster.
-- **Where the time goes, by host** splits each host's time into phases.
-- **Slowest endpoints** compares the median wait with the tail: a large difference means an
-  endpoint that is usually fine and sometimes slow.
-
-Click a point or bar to see its requests. Scroll to zoom in time and drag to move.
-
 ### Compare: what changed
 
-Open the later capture, such as the one after a fix, then select **Compare with…** and choose the
-earlier one. **Swap before and after** turns them round. The table lists every endpoint that is
-newly failing, slower, fixed, faster, still failing, or in one capture only. Double-click a row to
-see its requests in the open capture, and **Export comparison** to save it.
+Open the later capture, such as the one after a fix, then select **Compare…** (or the **Compare**
+tab) and choose the earlier one. **Swap before and after** turns them round. The table lists every
+endpoint that is newly failing, slower, fixed, faster, still failing, or in one capture only.
+Double-click a row to see its requests in the open capture, and **Export comparison** to save it.
 
 - **Slower** and **faster** require a change of at least 100 ms and 25% in the median
   recorded wait for successful network 2xx responses. The sample counts exclude failures,
@@ -142,20 +137,15 @@ see its requests in the open capture, and **Export comparison** to save it.
 
 Record both captures the same way: same browser, same steps, same cache setting.
 
-### Full report and export
+### Export and options
 
-**Full report** starts with the conclusion: the findings, the failures and where the time went. The
-evidence follows as an appendix. **Export report** saves it as HTML, Markdown or JSON.
+**Export ▾** saves the canonical report as HTML, Markdown, Brief Markdown (≤ 5 KiB), JSON, or
+Events JSONL.
 
-Query-string values are hidden in the window and in exports because they often hold tokens. **Show
-query strings** reveals them, in exports too. The search box looks in query strings even while
-they are hidden.
-
-The toolbar offers interactive, enterprise and reporting profiles. Under **compatibility**,
-**Slow means over** sets the wait above which an endpoint counts as slow (10 s at first). Type a
-new value and press Enter to analyse the capture again; the window remembers it. The other
-thresholds are options of the [command line](#command-line). The window follows the system's light
-or dark appearance.
+The toolbar offers **Profile** (`compatibility`, `interactive`, `enterprise`, `reporting`) and
+**Options…**, where you can configure the slow endpoint threshold, load a `config_facts.json` file
+for timeout-cluster matching, choose a display timezone, edit `--expect` rules, or toggle
+unredacted query strings. The window follows the system's light or dark appearance.
 
 ### Reading the evidence
 
@@ -274,7 +264,8 @@ Installing needs internet access; analysing a file does not.
 ## Command line
 
 ```bash
-har-analyze analyze capture.har                 # report in the terminal
+har-analyze analyze capture.har                 # JVM triage report in the terminal
+har-analyze analyze capture.har --full          # full terminal report with appendix & front-end
 har-analyze analyze capture.har -o report.md    # full report as Markdown
 har-analyze analyze capture.har --brief         # short Markdown summary, at most 5 KiB
 har-analyze analyze capture.har --json out.json # also write every figure as JSON
@@ -320,6 +311,7 @@ also has **Where the Elapsed Time Went**; the brief leaves it out.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `-o, --output FILE` | terminal | Write the report as Markdown to FILE. With `--brief`, writes the brief. |
+| `--full` | off | Print all appendix and front-end sections in the terminal (default is the compact JVM triage view). |
 | `--brief` | off | Compact Markdown summary, at most 5 KiB; leaves out front-end advice. |
 | `--json FILE` | – | Also write the full report as JSON (schema version 1). URLs are redacted as in the report. |
 | `--export-events FILE` | – | Also write one JSON event per request (JSON Lines), with UTC timestamps, path templates and no query strings. |

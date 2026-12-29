@@ -199,6 +199,31 @@ from .models import (
     timeout_fact_applies_to_response_wait,
     timeout_fact_seconds,
 )
+from .presentation import (
+    CaptureVerdict,
+    ColumnSpec,
+    FindingItem,
+    KeyValueGroup,
+    MetricTile,
+    PhaseShare,
+    ReportView,
+    TableBlock,
+    TableRow,
+    TimeAnnotation,
+    TimelineSlot,
+    build_report_view,
+)
+from .records import (
+    ConcurrencyPoint,
+    HostPhases,
+    Phase,
+    RequestFilter,
+    RequestRecord,
+    TimeBucket,
+    build_request_records,
+    concurrency_series,
+    format_log_search,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +296,10 @@ __all__ = [
     "AnalyzerSettings",
     "BackendNodeStats",
     "CacheAnalysis",
+    "CaptureVerdict",
+    "ColumnSpec",
     "CompressionAnalysis",
+    "ConcurrencyPoint",
     "ConfigFact",
     "ConnectionReuseStats",
     "DependencyPath",
@@ -285,6 +313,7 @@ __all__ = [
     "ErrorFingerprint",
     "ErrorOrigin",
     "ExpectedRule",
+    "FindingItem",
     "Har",
     "HarAnalysisReport",
     "HarAnalyzer",
@@ -304,29 +333,42 @@ __all__ = [
     "HarTimings",
     "HostClockOffset",
     "HostConnectionStats",
+    "HostPhases",
     "Incident",
     "IssueSeverity",
     "IssueType",
     "KeyFinding",
+    "KeyValueGroup",
     "LargeRequestBody",
     "LatencyPopulation",
     "LenientHarModel",
     "LongLivedConnection",
+    "MetricTile",
     "OutputFormatter",
     "PageSummary",
     "PathTemplateRule",
+    "Phase",
     "PhaseBreakdown",
+    "PhaseShare",
     "ReportSection",
+    "ReportView",
+    "RequestFilter",
     "RequestHeaderSize",
     "RequestOutcome",
     "RequestRateStats",
+    "RequestRecord",
     "RequestSummary",
     "RetryChain",
     "ServiceFailureStats",
     "SessionEvent",
     "StallEvent",
+    "TableBlock",
+    "TableRow",
+    "TimeAnnotation",
+    "TimeBucket",
     "TimeGap",
     "TimelineBucket",
+    "TimelineSlot",
     "TimeoutCluster",
     "TimingStatistics",
     "TransferEvidence",
@@ -334,9 +376,12 @@ __all__ = [
     "analyze",
     "app",
     "build_events",
+    "build_report_view",
+    "build_request_records",
     "callback",
     "classify_network_error",
     "compare",
+    "concurrency_series",
     "console",
     "content_encoding",
     "correlation_headers",
@@ -347,6 +392,7 @@ __all__ = [
     "error_fingerprint",
     "format_bytes",
     "format_duration_ms",
+    "format_log_search",
     "format_percentiles",
     "format_tail",
     "generate_brief_report",
@@ -492,6 +538,11 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
     brief: bool = typer.Option(
         False, "--brief", help="Compact Markdown summary (at most 5 KiB); no front-end advice"
     ),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Show all appendix and front-end sections in the terminal (default: JVM triage view)",
+    ),
     show_query: bool = typer.Option(
         False, "--show-query", help="Print query strings and fragments unredacted"
     ),
@@ -626,6 +677,7 @@ def analyze(  # noqa: PLR0913, PLR0917 - Typer requires one parameter per CLI op
             ),
             output=output,
             brief=brief,
+            full=full,
             export_events=export_events,
             json_output=json_output,
         )
@@ -677,6 +729,7 @@ def _run_analysis(  # noqa: PLR0913 - one argument per output option
     *,
     output: Path | None,
     brief: bool,
+    full: bool = False,
     export_events: Path | None,
     json_output: Path | None,
 ) -> None:
@@ -690,6 +743,7 @@ def _run_analysis(  # noqa: PLR0913 - one argument per output option
             err=True,
         )
     report = analyzer.analyze(har)
+    records = build_request_records(har, analyzer, report)
     if export_events:
         events = build_events(har, analyzer, har_file.name)
         _write_output(export_events, lambda path: write_events(events, path))
@@ -706,11 +760,13 @@ def _run_analysis(  # noqa: PLR0913 - one argument per output option
         else:
             typer.echo(brief_content, nl=False)
     elif output:
-        markdown_content = formatter.generate_markdown_report(report, har_file.name)
+        markdown_content = formatter.generate_markdown_report(
+            report, har_file.name, records=records
+        )
         _write_output(output, lambda path: write_text_atomic(path, markdown_content))
         typer.echo(f"Markdown report written to {output}")
     else:
-        formatter.print_report(report)
+        formatter.print_report(report, full=full, source_name=har_file.name, records=records)
 
 
 @app.command()

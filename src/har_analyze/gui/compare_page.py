@@ -1,4 +1,4 @@
-"""The compare tab: the open capture next to another one."""
+"""The Compare tab: the open capture side by side with another capture."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from ..compare import (
     CaptureComparison,
     ChangeKind,
     EndpointChange,
+    build_comparison_view,
     format_difference,
-    format_figure,
     format_wait,
 )
 from .style import Switch, card
@@ -51,7 +51,7 @@ TILE_COLUMNS = 3
 
 
 class ComparePage(QWidget):
-    """Headline figures of both captures and every endpoint that changed."""
+    """Headline figures from ``build_comparison_view`` and every endpoint that changed."""
 
     endpoint_chosen = Signal(object)  # EndpointChange
     choose_clicked = Signal()
@@ -59,7 +59,7 @@ class ComparePage(QWidget):
     export_clicked = Signal()
 
     def __init__(self, theme: Theme) -> None:
-        """Create an empty page."""
+        """Create an empty Compare tab."""
         super().__init__()
         self.theme = theme
         self.comparison: CaptureComparison | None = None
@@ -121,17 +121,17 @@ class ComparePage(QWidget):
         layout.addStretch(0)
 
     def set_theme(self, theme: Theme) -> None:
-        """Change colors."""
+        """Update theme colors."""
         self.theme = theme
         self.all_endpoints.set_colors(theme.answered, theme)
         self.table.viewport().update()
 
     def show_message(self, text: str) -> None:
-        """Say what is happening, above whatever comparison is shown."""
+        """Display status text above the comparison."""
         self.message.setText(text)
 
     def clear(self) -> None:
-        """Forget the comparison."""
+        """Forget the current comparison."""
         self.comparison = None
         self.model.set_rows([])
         self.show_message(EMPTY_TEXT)
@@ -139,24 +139,20 @@ class ComparePage(QWidget):
             widget.hide()
 
     def show_comparison(self, comparison: CaptureComparison) -> None:
-        """Show ``comparison``."""
+        """Render ``comparison`` using ``build_comparison_view``."""
         self.comparison = comparison
+        view = build_comparison_view(comparison)
         self.show_message(
-            f"Before: {comparison.before_name}\nAfter: {comparison.after_name}\n"
-            f"Endpoints: {comparison.summary or 'none'}"
+            f"Before: {comparison.before_name}\nAfter: {comparison.after_name}\n{view.headline}"
         )
         if not self.tiles:
-            for index, figure in enumerate(comparison.figures):
-                tile = FigureTile(figure.name)
+            for index, spec in enumerate(view.tiles):
+                tile = FigureTile(spec.label)
                 self.tiles.append(tile)
                 self._tile_grid.addWidget(tile, index // TILE_COLUMNS, index % TILE_COLUMNS)
-        for tile, figure in zip(self.tiles, comparison.figures, strict=True):
-            tile.show_figure(
-                f"{format_figure(figure.before, figure.unit)} → "
-                f"{format_figure(figure.after, figure.unit)}",
-                format_difference(figure.difference, figure.unit),
-            )
-        self.notes.setText(" ".join(comparison.notes))
+        for tile, spec in zip(self.tiles, view.tiles, strict=True):
+            tile.show_figure(spec.value, spec.detail, color=self.theme.tone_color(spec.tone) or "")
+        self.notes.setText(" ".join(view.notes))
         self._fill_table()
         for widget in (self._result, self.swap_button, self.export_button):
             widget.show()

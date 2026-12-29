@@ -1,10 +1,11 @@
-"""The waterfall tab: every request as a row, with its phases drawn on a shared time axis."""
+"""The Waterfall tab: linked timeline strip, request waterfall table, and JVM inspector."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from html import escape
 from typing import cast, override
 
@@ -34,10 +35,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..cli import format_bytes, format_duration_ms
-from .rows import Phase, RequestRow, RowFilter, display_name, distinct, log_search_text
+from ..formatting import format_bytes, format_duration_ms
+from ..presentation import TimeAnnotation
+from ..records import (
+    Phase,
+    RequestFilter,
+    RequestRecord,
+    display_name,
+    distinct,
+    format_log_search,
+    phase_label,
+    status_text,
+)
 from .style import ChoiceBox, Switch
 from .theme import LIGHT, Theme
+from .timeline_strip import TimelineStrip, format_offset
 from .widgets import (
     AnyIndex,
     Column,
@@ -54,13 +66,14 @@ ALL_KINDS = "All types"
 NOT_RECORDED = "-"
 WATERFALL_COLUMN = 8
 COLUMN_WIDTHS = (44, 68, 150, 190, 200, 88, 94, 72)
-SHRINKING_COLUMNS = {2: 64, 3: 110, 4: 110, 5: 74}  # column: narrowest width, on small windows
+SHRINKING_COLUMNS = {2: 64, 3: 110, 4: 110, 5: 74}
 WATERFALL_MIN_SHARE = 0.4
 TICK_STEPS = (1.0, 2.0, 5.0)
 MIN_SPAN_MS = 1.0
 ZOOM_STEP = 1.25
 SCROLL_STEPS = 10_000
 WHEEL_NOTCH = 120
+COPY_TEXT = "Copy for log search"
 
 
 def tick_values(start_ms: float, end_ms: float, count: int) -> list[float]:
@@ -72,20 +85,6 @@ def tick_values(start_ms: float, end_ms: float, count: int) -> list[float]:
     step = next((s * decade for s in TICK_STEPS if s * decade >= wanted), 10 * decade)
     first = math.ceil(start_ms / step)
     return [index * step for index in range(first, math.floor(end_ms / step) + 1)]
-
-
-def format_offset(milliseconds: float) -> str:
-    """Time since the capture started, exact enough for neighbouring ticks to differ."""
-    if abs(milliseconds) < 1000:  # noqa: PLR2004 - one second
-        return f"{milliseconds:g} ms"
-    seconds = milliseconds / 1000
-    if seconds < 60:  # noqa: PLR2004 - one minute
-        return f"{seconds:.10g} s"
-    minutes, rest = divmod(seconds, 60)
-    if minutes < 60:  # noqa: PLR2004 - one hour
-        return f"{minutes:.0f} min {rest:.6g} s"
-    hours, rem_minutes = divmod(minutes, 60)
-    return f"{hours:.0f} h {rem_minutes:.0f} min {rest:.6g} s"
 
 
 class TimeView(QObject):
@@ -185,13 +184,13 @@ class TimeHeader(QHeaderView):
 
 
 class WaterfallDelegate(QStyledItemDelegate):
-    """Draws one request's phases; everything is placed from recorded values only."""
+    """Draws one request's phases from recorded values only."""
 
     BAR_HEIGHT = 12
     MIN_WIDTH = 2.0
 
     def __init__(
-        self, model: RowsModel[RequestRow], time_view: TimeView, theme: Theme, parent: QWidget
+        self, model: RowsModel[RequestRecord], time_view: TimeView, theme: Theme, parent: QWidget
     ) -> None:
         """Create the painter for the waterfall column of ``model``."""
         super().__init__(parent)
@@ -207,7 +206,6 @@ class WaterfallDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: AnyIndex, /) -> None:
         super().paint(painter, option, index)
         if option.state & QStyle.StateFlag.State_Selected:
-            # The highlight would hide phases of a similar color, so it stops before the bars
             painter.fillRect(option.rect, QColor(self.theme.surface))
         rect = option.rect
         painter.save()
@@ -217,7 +215,7 @@ class WaterfallDelegate(QStyledItemDelegate):
         self._draw_request(painter, area, self._model.rows[index.row()])
         painter.restore()
 
-    def _draw_request(self, painter: QPainter, area: QRectF, row: RequestRow) -> None:
+    def _draw_request(self, painter: QPainter, area: QRectF, row: RequestRecord) -> None:
         view, theme = self._time_view, self.theme
         top = area.center().y() - self.BAR_HEIGHT / 2
         failed = row.is_problem
@@ -242,7 +240,7 @@ class WaterfallDelegate(QStyledItemDelegate):
                 hatch = QBrush(QColor(theme.muted_text), Qt.BrushStyle.BDiagPattern)
                 bar(cursor, row.unexplained_ms, hatch)
         right = max(view.x(max(cursor, row.end_ms), area), left + self.MIN_WIDTH)
-        if right - left <= self.MIN_WIDTH:  # too short to see, or its duration is unknown
+        if right - left <= self.MIN_WIDTH:
             color = theme.failed if failed else theme.answered
             painter.fillRect(QRectF(left, top, self.MIN_WIDTH, self.BAR_HEIGHT), QColor(color))
         if failed:
@@ -251,9 +249,8 @@ class WaterfallDelegate(QStyledItemDelegate):
         self._draw_duration(painter, area, row, left, right)
 
     def _draw_duration(
-        self, painter: QPainter, area: QRectF, row: RequestRow, left: float, right: float
+        self, painter: QPainter, area: QRectF, row: RequestRecord, left: float, right: float
     ) -> None:
-        """Write the duration after the bar, or before it when there is no room."""
         if right < area.left() or left > area.right():
             return
         text = format_duration_ms(row.total_ms) if row.total_ms >= 0 else "duration not recorded"
@@ -267,15 +264,7 @@ class WaterfallDelegate(QStyledItemDelegate):
         )
 
 
-def status_text(row: RequestRow) -> str:
-    """Status code, or why there is none."""
-    if row.error_category:
-        reason = row.error_category.replace("_", " ")
-        return f"{row.status} {reason}" if row.status else reason
-    return str(row.status)
-
-
-def size_text(row: RequestRow) -> str:
+def size_text(row: RequestRecord) -> str:
     """Bytes that crossed the network, or where the response came from instead."""
     if row.local_source:
         return "cache" if row.local_source == "browser cache" else "worker"
@@ -287,78 +276,136 @@ def known(value: float) -> float | None:
     return None if value < 0 else value
 
 
-def details_html(row: RequestRow, theme: Theme, *, show_query: bool) -> str:
-    """Everything the window knows about one request, as two tables side by side."""
+def details_html(
+    row: RequestRecord, theme: Theme, *, show_query: bool, has_http3: bool = False
+) -> str:
+    """3-column JVM request inspector: Phases + Server-Timing | Tier & Errors | Log Correlation."""
 
-    def pairs(items: list[tuple[str, str]]) -> str:
+    def pairs(heading: str, items: list[tuple[str, str]]) -> str:
+        filtered = [(name, val) for name, val in items if val]
+        if not filtered:
+            return ""
         cells = "".join(
-            f'<tr><td style="color:{theme.muted_text}; padding-right:16px">{escape(name)}</td>'
+            f'<tr><td style="color:{theme.muted_text}; padding-right:12px">{escape(name)}</td>'
             f"<td>{escape(value)}</td></tr>"
-            for name, value in items
-            if value
+            for name, value in filtered
         )
-        return f'<table cellspacing="0" cellpadding="2">{cells}</table>'
+        return (
+            f'<div style="font-weight:600; margin-bottom:4px">{escape(heading)}</div>'
+            f'<table cellspacing="0" cellpadding="2">{cells}</table>'
+        )
+
+    def utc(ts: datetime | None) -> str:
+        if ts is None:
+            return ""
+        return ts.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     path = row.path_with_query if show_query else row.path
     source = f"answered by the {row.local_source}" if row.local_source else ""
-    facts = [
-        ("Status", status_text(row)),
-        ("Error", row.error_text),
-        ("Type", row.kind),
-        ("Protocol", row.protocol),
-        ("Source", source),
-        ("Transferred", format_bytes(row.wire_bytes)),
-        ("Body, decoded", format_bytes(row.body_bytes)),
-        ("Server IP", row.server_ip),
-        ("Connection", row.connection),
-        *(
-            (f"Server says: {name}", format_duration_ms(value))
-            for name, value in row.server_timings.items()
-        ),
-        *row.correlation.items(),
-        *(("Note", warning) for warning in row.warnings),
-    ]
+
     phases = "".join(
-        f'<tr><td><span style="color:{theme.phases[phase]}">&#9632;</span> {escape(phase)}</td>'
-        f'<td align="right">{escape(format_duration_ms(row.phases.get(phase, -1.0)))}</td></tr>'
+        f'<tr><td><span style="color:{theme.phases[phase]}">&#9632;</span> '
+        f"{escape(phase_label(phase, has_http3=has_http3))}</td>"
+        f'<td align="right" style="padding-left:12px">'
+        f"{escape(format_duration_ms(row.phases.get(phase, -1.0)))}</td></tr>"
         for phase in Phase
     )
     if row.unexplained_ms >= 1:
         phases += (
-            f'<tr><td>Not broken down</td><td align="right">'
+            f'<tr><td>Not broken down</td><td align="right" style="padding-left:12px">'
             f"{format_duration_ms(row.unexplained_ms)}</td></tr>"
         )
-    total = escape(format_duration_ms(row.total_ms))
-    timing = (
-        f'<table cellspacing="0" cellpadding="2">{phases}'
-        f'<tr><td><b>Total</b></td><td align="right"><b>{total}</b></td></tr></table>'
+    server_timing_rows = "".join(
+        f'<tr><td style="color:{theme.muted_text}">Server: {escape(name)}</td>'
+        f'<td align="right" style="padding-left:12px">{escape(format_duration_ms(value))}</td></tr>'
+        for name, value in row.server_timings.items()
     )
+    total = escape(format_duration_ms(row.total_ms))
+    timing_col = (
+        '<div style="font-weight:600; margin-bottom:4px">Timings</div>'
+        f'<table cellspacing="0" cellpadding="2">{phases}'
+        f'<tr><td><b>Total</b></td><td align="right" style="padding-left:12px">'
+        f"<b>{total}</b></td></tr>{server_timing_rows}</table>"
+    )
+
+    exception_text = row.error_exception
+    if exception_text and row.error_root_cause and row.error_root_cause != exception_text:
+        exception_text += f" (root cause {row.error_root_cause})"
+    if exception_text and row.error_first_frame:
+        exception_text += f" at {row.error_first_frame}"
+
+    tier_col = pairs(
+        "Tier & Error Clues",
+        [
+            ("Status", status_text(row)),
+            ("Error", row.error_text),
+            ("Responder", row.error_responder),
+            ("Proxy reason", row.error_proxy_reason),
+            ("Java exception", exception_text),
+            ("Protocol", row.protocol),
+            ("Type", row.kind),
+            ("Source", source),
+            ("Transferred", format_bytes(row.wire_bytes)),
+            ("Body, decoded", format_bytes(row.body_bytes)),
+            (
+                "Request body",
+                format_bytes(row.request_body_bytes) if row.request_body_bytes > 0 else "",
+            ),
+            ("Request headers", row.request_header_note),
+            ("Connection", row.connection),
+            *(("Warning", warning) for warning in row.warnings),
+        ],
+    )
+
+    offset_note = (
+        f"Date header differs {row.clock_offset_seconds:+.0f}s from browser"
+        if row.clock_offset_seconds is not None
+        else ""
+    )
+    correlation_col = pairs(
+        "Log Correlation (UTC)",
+        [
+            ("Send estimate", utc(row.sent_at) or utc(row.started)),
+            ("First byte", utc(row.headers_at)),
+            ("Finished", utc(row.ended_at)),
+            ("Server IP", row.server_ip),
+            ("Node / route", row.node),
+            ("Clock offset", offset_note),
+            *sorted(row.correlation.items()),
+        ],
+    )
+
     started = row.started.isoformat(timespec="milliseconds")
     return (
         f"<p><b>{escape(row.method)}</b> {escape(row.host)}{escape(path)}<br>"
         f'<span style="color:{theme.muted_text}">HAR entry {row.entry_index}, started {started} '
         f"({format_offset(round(row.offset_ms, 1))} into the capture)</span></p>"
-        f'<table><tr><td valign="top" style="padding-right:48px">{timing}</td>'
-        f'<td valign="top">{pairs(facts)}</td></tr></table>'
+        f'<table><tr><td valign="top" style="padding-right:32px">{timing_col}</td>'
+        f'<td valign="top" style="padding-right:32px">{tier_col}</td>'
+        f'<td valign="top">{correlation_col}</td></tr></table>'
     )
 
 
-COPY_TEXT = "Copy for log search"
-
-
 class WaterfallPage(QWidget):
-    """Filters, the request table with its waterfall, and the details of one request."""
+    """Linked timeline strip, filters, waterfall table, and JVM request inspector."""
 
     def __init__(self, theme: Theme) -> None:
-        """Create an empty page."""
+        """Create an empty Waterfall tab."""
         super().__init__()
         self.theme = theme
         self.show_query = False
-        self.row_filter = RowFilter()
+        self._has_http3 = False
+        self.row_filter = RequestFilter()
         self.time_view = TimeView()
-        self._rows: list[RequestRow] = []
+        self._rows: list[RequestRecord] = []
         self._changing_controls = False
-        self.model: RowsModel[RequestRow] = RowsModel(
+
+        self.timeline_strip = TimelineStrip(theme)
+        self.timeline_strip.request_clicked.connect(self.select_request)
+        self.timeline_strip.range_selected.connect(self._time_range_brushed)
+        self.timeline_strip.range_cleared.connect(self._clear_time_range)
+
+        self.model: RowsModel[RequestRecord] = RowsModel(
             self._columns(),
             color_of=self._text_color,
             tip_of=lambda row: (
@@ -388,13 +435,14 @@ class WaterfallPage(QWidget):
         self.kind_choice = ChoiceBox()
         self.problems_only = Switch("Failures only")
         self.chosen_button = QPushButton()
+        self.range_button = QPushButton()
         self.count_label = plain_label()
         self.legend = Legend()
         self.time_scroll = QScrollBar(Qt.Orientation.Horizontal)
         self.details = text_browser()
         self.copy_button = QPushButton(COPY_TEXT)
         self.copy_button.setToolTip(
-            "Copy the UTC time, path, status and request IDs to look for in server logs"
+            "Copy UTC send/first-byte times, path, status, responder and correlation IDs"
         )
         self.copy_button.clicked.connect(self._copy_for_log_search)
         self.details_side = QWidget()
@@ -402,23 +450,30 @@ class WaterfallPage(QWidget):
         self.time_scroll.valueChanged.connect(self._scrolled)
         self._build_layout()
 
-    # ---------------------------------------------------------------- layout
-
     def _build_layout(self) -> None:
-        self.search.setPlaceholderText("Find in URL, status, IP or correlation ID")
+        self.search.setPlaceholderText("Find URL, status, IP, node, exception, or correlation ID")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._controls_changed)
         self.host_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.host_choice.setMaximumWidth(320)
+        self.host_choice.setMaximumWidth(280)
         self.kind_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.host_choice.activated.connect(self._controls_changed)
         self.kind_choice.activated.connect(self._controls_changed)
         self.problems_only.toggled.connect(self._controls_changed)
         self.chosen_button.clicked.connect(self._clear_chosen)
         self.chosen_button.hide()
+        self.range_button.clicked.connect(self._clear_time_range)
+        self.range_button.hide()
+
         filters = QHBoxLayout()
         filters.addWidget(self.search, 1)
-        for widget in (self.host_choice, self.kind_choice, self.problems_only, self.chosen_button):
+        for widget in (
+            self.host_choice,
+            self.kind_choice,
+            self.problems_only,
+            self.chosen_button,
+            self.range_button,
+        ):
             filters.addWidget(widget)
         filters.addWidget(self.count_label)
 
@@ -444,28 +499,34 @@ class WaterfallPage(QWidget):
         table_layout.setContentsMargins(0, 0, 0, 0)
         table_layout.addWidget(self.table, 1)
         table_layout.addWidget(self.time_scroll)
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(table_side)
+
         details_layout = QHBoxLayout(self.details_side)
         details_layout.setContentsMargins(0, 0, 8, 0)
         details_layout.addWidget(self.details, 1)
         details_layout.addWidget(self.copy_button, 0, Qt.AlignmentFlag.AlignTop)
         self.details_side.hide()
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.timeline_strip)
+        splitter.addWidget(table_side)
         splitter.addWidget(self.details_side)
-        splitter.setStretchFactor(0, 1)
-        splitter.setSizes([500, 230])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([210, 420, 210])
+
         layout = QVBoxLayout(self)
+        layout.setSpacing(6)
         layout.addLayout(filters)
         layout.addLayout(axis_controls)
         layout.addWidget(splitter, 1)
 
-    def _path(self, row: RequestRow) -> str:
+    def _path(self, row: RequestRecord) -> str:
         return row.path_with_query if self.show_query else row.path
 
-    def _name(self, row: RequestRow) -> str:
+    def _name(self, row: RequestRecord) -> str:
         return display_name(row, show_query=self.show_query)
 
-    def _columns(self) -> list[Column[RequestRow]]:
+    def _columns(self) -> list[Column[RequestRecord]]:
         return [
             Column("#", lambda r: str(r.entry_index), lambda r: r.entry_index),
             Column("Method", lambda r: r.method, lambda r: r.method, is_number=False),
@@ -478,7 +539,7 @@ class WaterfallPage(QWidget):
             Column("Waterfall", lambda _: "", lambda r: r.offset_ms, is_number=False),
         ]
 
-    def _text_color(self, row: RequestRow) -> str | None:
+    def _text_color(self, row: RequestRecord) -> str | None:
         if row.is_problem:
             return self.theme.critical
         is_quiet = row.local_source or row.error_category
@@ -486,12 +547,21 @@ class WaterfallPage(QWidget):
 
     # ---------------------------------------------------------------- content
 
-    def show_rows(self, rows: list[RequestRow]) -> None:
-        """List a newly opened capture, without any filter."""
-        self._rows = rows
-        self._fill_choice(self.host_choice, ALL_HOSTS, distinct(rows, lambda r: r.host))
-        self._fill_choice(self.kind_choice, ALL_KINDS, distinct(rows, lambda r: r.kind))
-        self.apply_filter(RowFilter())
+    def show_records(
+        self,
+        records: list[RequestRecord],
+        annotations: tuple[TimeAnnotation, ...] = (),
+        *,
+        has_http3: bool = False,
+    ) -> None:
+        """Display a newly opened capture, resetting filters."""
+        self._rows = records
+        self._has_http3 = has_http3
+        self._fill_choice(self.host_choice, ALL_HOSTS, distinct(records, lambda r: r.host))
+        self._fill_choice(self.kind_choice, ALL_KINDS, distinct(records, lambda r: r.kind))
+        self.timeline_strip.set_data(records, annotations)
+        self._refresh_legend()
+        self.apply_filter(RequestFilter())
 
     @staticmethod
     def _fill_choice(choice: QComboBox, everything: str, names: list[str]) -> None:
@@ -500,23 +570,33 @@ class WaterfallPage(QWidget):
         for name in names:
             choice.addItem(name, name)
 
+    def _refresh_legend(self) -> None:
+        self.legend.set_items(
+            [
+                *(
+                    (phase_label(phase, has_http3=self._has_http3), self.theme.phases[phase])
+                    for phase in Phase
+                ),
+                ("Failed", self.theme.failed),
+            ]
+        )
+
     def set_appearance(self, theme: Theme, *, show_query: bool) -> None:
-        """Change colors, and whether query values are readable."""
+        """Update theme colors and query-string visibility."""
         query_changed = self.show_query != show_query
         self.theme = self.delegate.theme = theme
         self.show_query = show_query
         self.header.theme = theme
         self.problems_only.set_colors(theme.failed, theme)
-        self.legend.set_items(
-            [*((str(phase), theme.phases[phase]) for phase in Phase), ("Failed", theme.failed)]
-        )
+        self.timeline_strip.set_theme(theme)
+        self._refresh_legend()
         if query_changed:
             self.model.resort()
         self.table.viewport().update()
         self._selection_changed()
 
-    def apply_filter(self, row_filter: RowFilter, chosen_label: str = "") -> None:
-        """List the requests ``row_filter`` lets through and fit the time axis to them."""
+    def apply_filter(self, row_filter: RequestFilter, chosen_label: str = "") -> None:
+        """Filter the listed requests and fit the waterfall axis to them."""
         self.row_filter = row_filter
         self._changing_controls = True
         self.search.setText(row_filter.text)
@@ -524,13 +604,23 @@ class WaterfallPage(QWidget):
         self.kind_choice.setCurrentIndex(max(self.kind_choice.findData(row_filter.kind), 0))
         self.problems_only.setChecked(row_filter.problems_only)
         self._changing_controls = False
+
         self.chosen_button.setVisible(row_filter.chosen is not None)
         if chosen_label:
-            text = self.fontMetrics().elidedText(chosen_label, Qt.TextElideMode.ElideMiddle, 320)
+            text = self.fontMetrics().elidedText(chosen_label, Qt.TextElideMode.ElideMiddle, 280)
             self.chosen_button.setText(f"✕  {text}")
             self.chosen_button.setToolTip(
                 f"<qt>Only {escape(chosen_label)}. Click to list all requests.</qt>"
             )
+
+        if row_filter.time_range_ms is not None:
+            low, high = row_filter.time_range_ms
+            self.range_button.setText(f"✕  {format_offset(low)} - {format_offset(high)}")
+            self.range_button.show()
+        else:
+            self.range_button.hide()
+            self.timeline_strip.clear_brush()
+
         shown = [row for row in self._rows if row_filter.matches(row)]
         self.model.set_rows(shown)
         self.count_label.setText(f"{len(shown):,} of {len(self._rows):,} requests")
@@ -555,23 +645,41 @@ class WaterfallPage(QWidget):
     def _clear_chosen(self) -> None:
         self.apply_filter(replace(self.row_filter, chosen=None))
 
+    @Slot(float, float)
+    def _time_range_brushed(self, start_ms: float, end_ms: float) -> None:
+        self.apply_filter(replace(self.row_filter, time_range_ms=(start_ms, end_ms)))
+
+    @Slot()
+    def _clear_time_range(self) -> None:
+        if self.row_filter.time_range_ms is not None:
+            self.apply_filter(replace(self.row_filter, time_range_ms=None))
+
+    @Slot(int)
     def select_request(self, entry_index: int) -> None:
-        """Select one request, dropping the filter if it hides it."""
+        """Select one request, clearing filters if needed."""
         if all(row.entry_index != entry_index for row in self.model.rows):
-            self.apply_filter(RowFilter())
+            self.apply_filter(RequestFilter())
         for position, row in enumerate(self.model.rows):
             if row.entry_index == entry_index:
                 self.table.selectRow(position)
                 self.table.scrollTo(
                     self.model.index(position, 0), QTableView.ScrollHint.PositionAtCenter
                 )
+                return
 
     @Slot()
     def _selection_changed(self) -> None:
         indexes: list[QModelIndex] = self.table.selectionModel().selectedRows()
         if indexes:
             row = self.model.rows[indexes[0].row()]
-            self.details.setHtml(details_html(row, self.theme, show_query=self.show_query))
+            self.details.setHtml(
+                details_html(
+                    row,
+                    self.theme,
+                    show_query=self.show_query,
+                    has_http3=self._has_http3,
+                )
+            )
         self.copy_button.setText(COPY_TEXT)
         self.details_side.setVisible(bool(indexes))
 
@@ -580,14 +688,14 @@ class WaterfallPage(QWidget):
         indexes: list[QModelIndex] = self.table.selectionModel().selectedRows()
         if indexes:
             row = self.model.rows[indexes[0].row()]
-            QGuiApplication.clipboard().setText(log_search_text(row, show_query=self.show_query))
+            QGuiApplication.clipboard().setText(format_log_search(row, show_query=self.show_query))
             self.copy_button.setText("✓ Copied")
 
     # ---------------------------------------------------------------- time axis
 
     @Slot()
     def fit(self) -> None:
-        """Show the whole time span of the listed requests."""
+        """Show the full time span of the listed requests."""
         rows = self.model.rows
         start = min((row.offset_ms for row in rows), default=0.0)
         end = max(
@@ -616,7 +724,6 @@ class WaterfallPage(QWidget):
         self.time_view.move_to(full[0] + value / SCROLL_STEPS * (full[1] - full[0]))
 
     def _fit_columns(self) -> None:
-        """Give the waterfall its share of the width, until a column is resized by hand."""
         if self._columns_set_by_hand:
             return
         room = self.table.viewport().width() * (1 - WATERFALL_MIN_SHARE)
@@ -634,7 +741,7 @@ class WaterfallPage(QWidget):
             self._columns_set_by_hand = True
 
     def waterfall_area(self) -> QRectF:
-        """Where the waterfall column draws, in the table's own coordinates."""
+        """Where the waterfall column draws, in table viewport coordinates."""
         left = self.table.columnViewportPosition(WATERFALL_COLUMN)
         return plot_area(QRect(left, 0, self.table.columnWidth(WATERFALL_COLUMN), 1))
 
@@ -647,7 +754,6 @@ class WaterfallPage(QWidget):
         return super().eventFilter(watched, event)
 
     def _wheel(self, event: QWheelEvent) -> bool:
-        """Zoom with Ctrl/⌘, move sideways through time; leave other scrolling to the table."""
         area = self.waterfall_area()
         x, turned = event.position().x(), event.angleDelta()
         if x < area.left():

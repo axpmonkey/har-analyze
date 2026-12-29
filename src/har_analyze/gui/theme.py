@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .rows import Phase
+from ..presentation import Tone
+from ..records import Phase
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,31 @@ class Theme:
     critical: str
     critical_soft: str
     phases: dict[Phase, str]
+
+    def phase_color(self, phase_name: str) -> str:
+        """Color for a phase display name (from ``Phase`` or ``PhaseShare``)."""
+        mapping = {
+            "Queued": self.phases[Phase.QUEUED],
+            "DNS": self.phases[Phase.DNS],
+            "TCP connect": self.phases[Phase.TCP],
+            "Connect (excl. TLS)": self.phases[Phase.TCP],
+            "Connect excl. TLS": self.phases[Phase.TCP],
+            "TLS": self.phases[Phase.TLS],
+            "Send": self.phases[Phase.SEND],
+            "Wait (TTFB)": self.phases[Phase.WAIT],
+            "Receive": self.phases[Phase.RECEIVE],
+        }
+        return mapping.get(phase_name, self.answered)
+
+    def tone_color(self, tone: Tone) -> str | None:
+        """Text color for a semantic ``Tone``, or None for normal text."""
+        if tone == "critical":
+            return self.critical
+        if tone == "warning":
+            return self.warning
+        if tone == "muted":
+            return self.muted_text
+        return None
 
 
 # Neighbouring phase colors were checked for color-blind separation in both appearances.

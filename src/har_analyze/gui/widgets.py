@@ -1,9 +1,10 @@
-"""Small building blocks the tabs share: sortable tables, bars and figures."""
+"""Shared building blocks for the GUI: sortable tables, phase bar, figures, and legends."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from html import escape
 from typing import cast, override
 
 from PySide6.QtCore import (
@@ -15,11 +16,11 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import (
     QColor,
     QHelpEvent,
-    QMouseEvent,
     QPainter,
     QPainterPath,
     QPaintEvent,
@@ -28,6 +29,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QSizePolicy,
@@ -37,6 +39,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from ..formatting import format_duration_ms
+from ..presentation import PhaseShare, TableBlock, TableRow
+from .theme import LIGHT, Theme
 
 type AnyIndex = QModelIndex | QPersistentModelIndex
 NO_PARENT = QModelIndex()
@@ -162,7 +168,7 @@ def configure_table(view: QTableView) -> None:
     header = view.horizontalHeader()
     header.setHighlightSections(False)
     header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # as given until a click
+    header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
     header.setSortIndicatorClearable(False)
     view.setSortingEnabled(True)
 
@@ -209,7 +215,7 @@ def heading_label(text: str) -> QLabel:
 class FigureTile(QFrame):
     """One headline number with its name above and a remark below."""
 
-    VALUE_SCALE = 1.7
+    VALUE_SCALE = 1.65
 
     def __init__(self, title: str) -> None:
         """Create an empty tile named ``title``."""
@@ -234,133 +240,6 @@ class FigureTile(QFrame):
         self.value.setText(value)
         self.value.setStyleSheet(f"color: {color}" if color else "")
         self.remark.setText(remark)
-
-
-@dataclass(frozen=True, slots=True)
-class BarSegment:
-    """One colored part of a bar."""
-
-    value: float
-    color: str
-
-
-@dataclass(frozen=True, slots=True)
-class Bar:
-    """One labelled bar. ``key`` is handed back when it is clicked."""
-
-    label: str
-    segments: tuple[BarSegment, ...]  # drawn end to end
-    text: str
-    tip: str
-    key: object
-    track: float = 0.0  # a paler bar behind the segments, for a larger second value
-
-    @property
-    def extent(self) -> float:
-        """Length of the longest part."""
-        return max(sum(segment.value for segment in self.segments), self.track)
-
-
-class BarList(QWidget):
-    """Horizontal bars, each with its name before it and its value written after it."""
-
-    bar_clicked = Signal(object)
-
-    ROW_HEIGHT = 26
-    BAR_HEIGHT = 14
-    GAP = 10
-    TRACK_ALPHA = 80
-
-    def __init__(self) -> None:
-        """Create an empty list."""
-        super().__init__()
-        self.bars: list[Bar] = []
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-    def set_bars(self, bars: list[Bar]) -> None:
-        """Show ``bars``, top to bottom."""
-        self.bars = bars
-        self.setCursor(Qt.CursorShape.PointingHandCursor if bars else Qt.CursorShape.ArrowCursor)
-        self.updateGeometry()
-        self.update()
-
-    def bar_at(self, y: float) -> Bar | None:
-        """Return the bar in the row at height ``y``."""
-        index = int(y // self.ROW_HEIGHT)
-        return self.bars[index] if 0 <= index < len(self.bars) else None
-
-    @override
-    def sizeHint(self) -> QSize:
-        return QSize(480, max(1, len(self.bars)) * self.ROW_HEIGHT + self.GAP)
-
-    @override
-    def minimumSizeHint(self) -> QSize:
-        return QSize(260, self.sizeHint().height())
-
-    @override
-    def event(self, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.ToolTip:
-            help_event = cast("QHelpEvent", event)
-            bar = self.bar_at(help_event.pos().y())
-            QToolTip.showText(help_event.globalPos(), bar.tip if bar else "", self)
-            return True
-        return super().event(event)
-
-    @override
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        bar = self.bar_at(event.position().y())
-        if bar and event.button() == Qt.MouseButton.LeftButton:
-            self.bar_clicked.emit(bar.key)
-
-    @override
-    def paintEvent(self, event: QPaintEvent) -> None:
-        if not self.bars:
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        metrics = self.fontMetrics()
-        # The advance is rounded to whole pixels; without slack the widest label is cut short
-        widest = max(metrics.horizontalAdvance(bar.label) for bar in self.bars) + 4
-        label_width = min(widest, self.width() * 2 // 5)
-        text_width = max(metrics.horizontalAdvance(bar.text) for bar in self.bars) + 4
-        left = float(label_width + self.GAP)
-        room = max(20.0, self.width() - left - text_width - 2 * self.GAP)
-        scale = room / (max(bar.extent for bar in self.bars) or 1.0)
-        ink = self.palette().color(QPalette.ColorRole.WindowText)
-        middle = Qt.AlignmentFlag.AlignVCenter
-        for index, bar in enumerate(self.bars):
-            top = index * self.ROW_HEIGHT
-            painter.setPen(ink)
-            painter.drawText(
-                QRectF(0, top, label_width, self.ROW_HEIGHT),
-                int(Qt.AlignmentFlag.AlignRight | middle),
-                metrics.elidedText(bar.label, Qt.TextElideMode.ElideMiddle, label_width),
-            )
-            bar_top = top + (self.ROW_HEIGHT - self.BAR_HEIGHT) / 2
-            # One rounded outline cuts the whole bar, so segments still meet edge to edge
-            outline = QPainterPath()
-            length = bar.extent * scale
-            radius = min(length, self.BAR_HEIGHT) / 2
-            outline.addRoundedRect(QRectF(left, bar_top, length, self.BAR_HEIGHT), radius, radius)
-            painter.save()
-            painter.setClipPath(outline)
-            if bar.track:
-                pale = QColor(bar.segments[0].color)
-                pale.setAlpha(self.TRACK_ALPHA)
-                painter.fillRect(QRectF(left, bar_top, bar.track * scale, self.BAR_HEIGHT), pale)
-            x = left
-            for segment in bar.segments:
-                width = segment.value * scale
-                painter.fillRect(QRectF(x, bar_top, width, self.BAR_HEIGHT), QColor(segment.color))
-                x += width
-            painter.restore()
-            painter.setPen(ink)
-            painter.drawText(
-                QRectF(left + bar.extent * scale + self.GAP, top, text_width, self.ROW_HEIGHT),
-                int(Qt.AlignmentFlag.AlignLeft | middle),
-                bar.text,
-            )
-        painter.end()
 
 
 class Legend(QWidget):
@@ -409,3 +288,215 @@ class Legend(QWidget):
             )
             x += width + self.SPACING
         painter.end()
+
+
+class _PhaseStrip(QWidget):
+    """Proportional stacked horizontal bar for phase shares."""
+
+    BAR_HEIGHT = 12
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shares: tuple[PhaseShare, ...] = ()
+        self.theme: Theme = LIGHT
+        self.setFixedHeight(self.BAR_HEIGHT + 4)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_data(self, shares: tuple[PhaseShare, ...], theme: Theme) -> None:
+        """Update displayed phase shares and theme."""
+        self.shares = shares
+        self.theme = theme
+        self.update()
+
+    @override
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.ToolTip and self.shares:
+            help_event = cast("QHelpEvent", event)
+            tip = "\n".join(
+                f"{share.name}: {share.percentage:.1f}% ({format_duration_ms(share.total_ms)})"
+                for share in self.shares
+            )
+            QToolTip.showText(help_event.globalPos(), tip, self)
+            return True
+        return super().event(event)
+
+    @override
+    def paintEvent(self, event: QPaintEvent) -> None:
+        if not self.shares:
+            return
+        total = sum(share.total_ms for share in self.shares)
+        if total <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        top = (self.height() - self.BAR_HEIGHT) / 2
+        outline = QPainterPath()
+        outline.addRoundedRect(
+            QRectF(0, top, float(self.width()), float(self.BAR_HEIGHT)),
+            self.BAR_HEIGHT / 2,
+            self.BAR_HEIGHT / 2,
+        )
+        painter.setClipPath(outline)
+        x = 0.0
+        for share in self.shares:
+            width = share.total_ms / total * self.width()
+            painter.fillRect(
+                QRectF(x, top, width, float(self.BAR_HEIGHT)),
+                QColor(self.theme.phase_color(share.name)),
+            )
+            x += width
+        painter.end()
+
+
+class PhaseAttributionBar(QFrame):
+    """Compact card showing where summed request phase time went."""
+
+    def __init__(self) -> None:
+        """Create an empty phase attribution bar."""
+        super().__init__()
+        self.setObjectName("card")
+        self.title = heading_label("Time attribution")
+        self.legend = Legend()
+        self.strip = _PhaseStrip()
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(self.title)
+        top.addWidget(self.legend, 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 8, 14, 10)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addWidget(self.strip)
+
+    def show_shares(self, shares: tuple[PhaseShare, ...], theme: Theme) -> None:
+        """Render ``shares`` using ``theme``; hides itself when empty."""
+        shown = tuple(share for share in shares if share.percentage >= 1.0)
+        self.setVisible(bool(shown))
+        if not shown:
+            return
+        self.strip.set_data(shown, theme)
+        self.legend.set_items(
+            [
+                (f"{share.name} {share.percentage:.0f}%", theme.phase_color(share.name))
+                for share in shown
+            ]
+        )
+
+
+_UNIT_MS: tuple[tuple[str, float], ...] = (
+    ("ms", 1.0),
+    ("s", 1000.0),
+    ("min", 60_000.0),
+    ("h", 3_600_000.0),
+)
+
+
+def _cell_sort_key(text: str) -> float | str | None:
+    """Parse numeric-ish cells (counts, percentages, ms/s) for natural sorting."""
+    stripped = text.strip()
+    if stripped in ("", "-"):
+        return None
+    cleaned = stripped.replace(",", "").lstrip("~")
+    if cleaned.endswith("%"):
+        try:
+            return float(cleaned[:-1])
+        except ValueError:
+            return stripped
+    first_token = cleaned.split()[0]
+    try:
+        num = float(first_token)
+    except ValueError:
+        return stripped
+    rest = cleaned[len(first_token) :].strip()
+    multiplier = next((scale for unit, scale in _UNIT_MS if rest.startswith(unit)), 1.0)
+    return num * multiplier
+
+
+class TableBlockView(QWidget):
+    """Generic viewer for any ``TableBlock``: sortable table, notes, and evidence blocks."""
+
+    row_activated = Signal(object)  # TableRow
+
+    def __init__(self) -> None:
+        """Create an empty table block view."""
+        super().__init__()
+        self.block: TableBlock | None = None
+        self.theme: Theme = LIGHT
+        self.note_label = hint_label()
+        self.note_label.setWordWrap(True)
+        self.model: RowsModel[TableRow] = RowsModel([])
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        configure_table(self.table)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.activated.connect(self._activated)
+        self.details = text_browser()
+        self.details.setMaximumHeight(160)
+        self.details.hide()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self.note_label)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.details)
+
+    def show_block(self, block: TableBlock | None, theme: Theme) -> None:
+        """Render ``block`` directly from ``ReportView``."""
+        self.block = block
+        self.theme = theme
+        if block is None:
+            self.note_label.setText("")
+            self.model = RowsModel([])
+            self.table.setModel(self.model)
+            self.details.hide()
+            return
+
+        self.note_label.setText(block.note)
+        self.note_label.setVisible(bool(block.note))
+        columns = [
+            Column[TableRow](
+                title=col.title,
+                text=(lambda row, idx=idx: row.cells[idx]),
+                sort_key=(
+                    (lambda row, idx=idx: _cell_sort_key(row.cells[idx]))
+                    if col.align == "right"
+                    else (lambda row, idx=idx: row.cells[idx])
+                ),
+                is_number=col.align == "right",
+            )
+            for idx, col in enumerate(block.columns)
+        ]
+        self.model = RowsModel(
+            columns,
+            color_of=lambda row: self.theme.tone_color(row.tone),
+            tip_of=lambda row: (
+                "Double-click to filter Waterfall to these requests."
+                if (row.drill_entries or row.drill_host)
+                else ""
+            ),
+        )
+        self.model.set_rows(list(block.rows))
+        self.table.setModel(self.model)
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.resizeColumnsToContents()
+
+        extra_parts: list[str] = []
+        if block.footnotes:
+            extra_parts.extend(
+                f'<p style="color:{theme.muted_text}">{escape(note)}</p>'
+                for note in block.footnotes
+            )
+        for heading, lines in block.blocks:
+            items = "".join(f"<li>{escape(line)}</li>" for line in lines)
+            extra_parts.append(f"<p><b>{escape(heading)}</b></p><ul>{items}</ul>")
+        if extra_parts:
+            self.details.setHtml("".join(extra_parts))
+            self.details.show()
+        else:
+            self.details.hide()
+
+    @Slot(QModelIndex)
+    def _activated(self, index: QModelIndex) -> None:
+        if 0 <= index.row() < len(self.model.rows):
+            self.row_activated.emit(self.model.rows[index.row()])

@@ -42,6 +42,10 @@ QToolButton:disabled, QPushButton:disabled, QComboBox:disabled {{ color: {theme.
 #primary {{ background: {accent}; border-color: {accent}; color: #ffffff; font-weight: 600; }}
 #primary:hover, #primary:pressed {{ background: {theme.accent_strong};
   border-color: {theme.accent_strong}; }}
+#pill {{ border-radius: 12px; padding: 4px 12px; background: transparent;
+  border: 1px solid {theme.border}; color: {theme.muted_text}; }}
+#pill:hover {{ background: {theme.hover}; color: {theme.text}; }}
+#pill:checked {{ background: {accent}; border-color: {accent}; color: #ffffff; font-weight: 600; }}
 
 QComboBox, QLineEdit, QDoubleSpinBox {{ background: {theme.surface};
   border: 1px solid {theme.border};

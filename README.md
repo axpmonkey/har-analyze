@@ -15,9 +15,9 @@ It comes in two forms that share the same analysis, so their figures always agre
 Everything runs on your computer. HAR Analyze never uploads a capture and never contacts the
 servers in it.
 
-![The Waterfall tab: requests on a shared time axis, two of them failed with status 504 after about 2 seconds, and the phase times of the selected one](docs/waterfall.png)
+![The Waterfall tab: collapsible timeline strip with timeout ceiling line, error burst band and in-flight concurrency above the request waterfall and 3-column JVM inspector](docs/waterfall.png)
 
-*A made-up checkout page: the shipping quote times out twice after about 2 s, then succeeds.*
+*A made-up checkout page: the shipping quote hits a ~2 s gateway timeout three times (`nginx/1.25.4`, status 504), then succeeds.*
 
 **Contents:** [Windows program](#get-started-the-windows-program) ·
 [Record a HAR file](#record-a-har-file) · [Using the window](#using-the-window) ·
@@ -109,11 +109,12 @@ fingerprints and Java exceptions, and **Log Correlation (UTC)** with **Copy for 
 
 | To | Do this |
 | --- | --- |
-| Find requests | Type part of a URL, status, IP address or correlation ID |
+| Find requests | Type part of a URL, status, IP address, node/route, Java exception or correlation ID |
 | Narrow the list | Choose a host or type, or switch on **Failures only** |
+| Brush a time window | Click **Brush range** in the timeline strip and drag the window to live-filter the waterfall below |
 | Sort | Click a column heading |
-| See one request in full | Click it: phase times, status or error, protocol, sizes, server IP, connection, correlation IDs, and the times the server itself reported (`Server-Timing`, `X-Response-Time`, `X-Runtime`) |
-| Look it up in server logs | Select **Copy for log search** beside the details: its UTC start and end, path, status and request IDs |
+| See one request in full | Click it: 3-column inspector with phase times + `Server-Timing`, tier & error clues (responder fingerprint, proxy reason, Java exception/frame, sizes), and UTC log correlation |
+| Look it up in server logs | Select **Copy for log search** beside the details: UTC send estimate, first byte, finish time, clock-offset warning, server IP, node/route, Java exception and correlation IDs |
 | Zoom in time | Hold **Ctrl** (**⌘** on macOS) and scroll over the bars, or use **-** and **+** |
 | See every listed request again | Select **Fit** |
 
@@ -214,7 +215,8 @@ sees only its own side of the connection.
 | **Receive** dominates | A large body, a slow link, or a server that streams its answer | Response size, compression, paging |
 | **Queued** is long | The browser held the request back, often because all its HTTP/1.1 connections to that host were busy | Requests running at the same moment; HTTP/2 |
 | **DNS**, **TCP connect** or **TLS** on many requests to one host | Connections are not being reused | Keep-alive settings on the server and each proxy |
-| Several failures with nearly the same duration | A timeout somewhere on the path | Timeout settings with that length |
+| Several failures with nearly the same duration | A timeout somewhere on the path | Timeout settings with that length (`--config-facts`) |
+| Requests sent apart, all answered together (host-wide stall) | Possible JVM stop-the-world GC pause, thread-pool exhaustion, or DB lock contention | JVM GC logs, thread dumps, and proxy logs for the stall window |
 | Failures on different endpoints at the same moment | Something they share failed | The shared proxy, server or database |
 | Status 0 with a network error | No usable response reached the browser | The error category; firewalls, certificates, ad blockers |
 | A gap with no requests | The browser was busy, or waiting for the user | JavaScript work, in the browser's own profiler |
@@ -281,30 +283,34 @@ har-analyze compare before.har after.har        # what changed between two captu
 The beginning of `--brief` for a sample capture (shortened):
 
 ```text
-# HAR brief: capture.har
+# HAR brief: checkout.har
 
-- Capture: 2026-11-18T11:49:20.651+00:00 → 2026-11-18T11:49:42.481+00:00 (21.83 s), 68 request(s); query values redacted
-- Percentiles cover the 59 request(s) answered over the network; not included: 2 cancelled, blocked or not sent; 7 network error(s)
-- 0 (no response): 7; 2xx: 28; 3xx: 25; 4xx: 4; 5xx: 4; cancelled by the browser (informational): 1; …
+- Verdict: ▲ High: 7 findings (15 requests in 7.84 s · longest 2.01 s · 365.7 KiB transferred · 98% Wait (TTFB); query values redacted)
+- Percentiles cover the 15 request(s) answered over the network
+- 2xx: 11; 4xx: 1; 5xx: 3
 
 ## Findings
-- [CRITICAL] 7 network error(s): empty_response (2), connection_refused (1), cors_rejected (1), dns (1), too_many_redirects (1), truncated_response (1) …
-- [HIGH] 4 5xx response(s) (500 x1, 502 x1, 503 x1, 504 x1) on 1 endpoint(s): GET /api/delay (4) …
-- [HIGH] 1 upload(s) were rejected with 413 (bodies up to 200.0 KiB) …
+- [HIGH] 3 requests had similar durations (wait): 2 s to 2.01 s (504 x3); 504 responses are consistent with a gateway/proxy timeout …
+- [HIGH] 3 5xx response(s) (504 x3) on 1 endpoint(s): POST api.example.test/v1/shipping/quote (3) …
+- [MEDIUM] POST api.example.test/v1/shipping/quote was sent 4 times: failed 3 time(s) (504, 504, 504), then worked …
 
 ## Incidents (failed requests by endpoint and signature)
-- [HIGH] 1 of 16 GET localhost:18080/api/delay → 504; failed 2026-11-18T11:49:31.942+00:00; wait 2.01 s
-- [HIGH] 1 of 1 GET localhost:18099/nothing → connection_refused; failed 2026-11-18T11:49:31.947+00:00; wait -; …
+- 1 | HIGH | 3 of 4 | POST api.example.test/v1/shipping/quote | 504 | 2026-01-05T09:00:02.910+00:00 → 2026-01-05T09:00:07.108+00:… | 2 s to 2.01 s
+- 2 | MEDIUM | 1 of 1 | GET cdn.example.test/img/item-3.jpg | 404 | 2026-01-05T09:00:00.514+00:00 | 27 ms
 
-## Slowest endpoints by wait (TTFB, non-5xx responses; ms; tail = p95, or max when n<20)
-| Endpoint | n | Wait tail | Wait p50 | Total tail |
-|---|---|---|---|---|
-| GET localhost:18080/api/delay | 11 | 1,509 (max) | 7 | 2,010 |
+## Timeout clusters
+- ~2 s | wait | 504 gateway timeout evidence | 3 | 2 s to 2.01 s | 2 ms | 504 x3 | POST https://api.example.test/v1/shipping/quote (3)
+
+## Slowest Endpoints by Wait (TTFB, non-5xx responses)
+| Endpoint Template | Count | Tail total | Tail wait (TTFB) | Tail net | Most time in |
+|---|---|---|---|---|---|
+| GET api.example.test/v1/recommendations | 1 | 620 ms (max, n=1) | 613 ms (max, n=1) | 5 ms (max, n=1) | Wait (TTFB) |
+| POST api.example.test/v1/shipping/quote | 1 | 540 ms (max, n=1) | 533 ms (max, n=1) | 5 ms (max, n=1) | Wait (TTFB) |
 ```
 
-In any report, start with the findings and the incidents. Every failed request is in exactly one
-incident, with the time window to search in server logs and which logs to open. The full report
-also has **Where the Elapsed Time Went**; the brief leaves it out.
+Every output—terminal (default JVM triage view or `--full`), Markdown, brief, JSON, and the
+desktop window—renders from the same `ReportView` and `RequestRecord` model so verdicts, counts,
+timings, and log-correlation timestamps always agree.
 
 ### Options of `analyze`
 
